@@ -1,0 +1,7 @@
+*.log
+*.obj
+*.lib
+*.exp
+*.pdb
+.DS_Store
+Thumbs.db
