@@ -502,7 +502,29 @@ TaskQueryResult QueryScheduledTaskXml() {
 
     std::wstring xmlLower = ToLowerW(DecodeTaskXml(rawOut));
     res.exists = xmlLower.find(L"<task") != std::wstring::npos;
-    res.enabled = xmlLower.find(L"<enabled>true</enabled>") != std::wstring::npos;
+
+    // Task Scheduler 的 <Settings><Enabled> 默认值是 true，而 Register-ScheduledTask
+    // 生成的 XML 通常根本不写这个节点。所以不能要求「显式存在 <Enabled>true</Enabled>」，
+    // 否则一个正常运行的任务会被误判为已禁用。只有 <Settings> 段内显式出现 false 才算禁用；
+    // 触发器自身的 <Enabled> 是另一回事（禁用触发器不等于禁用任务），不能拿来判定。
+    bool enabled = true;
+    const size_t settingsBegin = xmlLower.find(L"<settings>");
+    if (settingsBegin != std::wstring::npos) {
+        size_t settingsEnd = xmlLower.find(L"</settings>", settingsBegin);
+        if (settingsEnd == std::wstring::npos) settingsEnd = xmlLower.size();
+        const std::wstring settings = xmlLower.substr(settingsBegin, settingsEnd - settingsBegin);
+        const size_t flag = settings.find(L"<enabled>");
+        if (flag != std::wstring::npos) {
+            const size_t valueBegin = flag + 9;  // strlen("<enabled>")
+            const size_t valueEnd = settings.find(L"</enabled>", valueBegin);
+            if (valueEnd != std::wstring::npos) {
+                const std::wstring value = settings.substr(valueBegin, valueEnd - valueBegin);
+                enabled = value.find(L"false") == std::wstring::npos;
+            }
+        }
+    }
+    res.enabled = enabled;
+
     res.highest = xmlLower.find(L"<runlevel>highestavailable</runlevel>") != std::wstring::npos;
     return res;
 }
@@ -522,11 +544,16 @@ LogSummary InspectLogs(std::wstring& outProxyLogPath, std::wstring& outHelperLog
     std::string raw;
     if (ReadFileTailBytes(outProxyLogPath, 64 * 1024, raw)) {
         s.proxyLogExists = true;
-        s.iatPatched = raw.find("IAT SendInput patched") != std::string::npos;
-        s.firstIntercepted = raw.find("first intercepted call") != std::string::npos;
-        s.pipeConnected = raw.find("connected to helper") != std::string::npos;
-        s.helperNotReachable = raw.find("helper not reachable") != std::string::npos;
-        s.hdrActive = raw.find("DuplicateOutput1(FP16/10bit) succeeded") != std::string::npos;
+        // 日志跨进程、跨版本追加，只统计「最近一次 vrdashboard 会话」的内容。
+        // 否则上一次运行（甚至上一版构建）留下的关键字会让结论完全失真。
+        static const char kSessionMarker[] = "Input forward: initialized";
+        const size_t lastSession = raw.rfind(kSessionMarker);
+        const std::string view = (lastSession == std::string::npos) ? raw : raw.substr(lastSession);
+        s.iatPatched = view.find("IAT SendInput patched") != std::string::npos;
+        s.firstIntercepted = view.find("first intercepted call") != std::string::npos;
+        s.pipeConnected = view.find("connected to helper") != std::string::npos;
+        s.helperNotReachable = view.find("helper not reachable") != std::string::npos;
+        s.hdrActive = view.find("DuplicateOutput1(FP16/10bit) succeeded") != std::string::npos;
     }
 
     if (ReadFileTailBytes(outHelperLogPath, 64 * 1024, raw)) {

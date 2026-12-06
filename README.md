@@ -179,8 +179,8 @@ UIPI 吞掉导致按键卡死；辅助进程也会在客户端断开时自动补
 
 ## 版本
 
-当前版本：**v1.1.0**（完整变更记录见 [CHANGELOG.md](CHANGELOG.md)）。三个二进制启动时都会在日志首部打出
-`SteamVR Desktop HDR Fix 1.1.0 (component=...)` 横幅，方便确认实际运行的是哪一版。
+当前版本：**v1.1.1**（完整变更记录见 [CHANGELOG.md](CHANGELOG.md)）。三个二进制启动时都会在日志首部打出
+`SteamVR Desktop HDR Fix 1.1.1 (component=...)` 横幅，方便确认实际运行的是哪一版。
 
 ---
 
@@ -232,4 +232,4 @@ UIPI 吞掉导致按键卡死；辅助进程也会在客户端断开时自动补
 powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
 ```
 
-产物位于 `dist\SteamVR-Desktop-HDR-Fix-v1.1.0.zip`。
+产物位于 `dist\SteamVR-Desktop-HDR-Fix-v1.1.1.zip`。

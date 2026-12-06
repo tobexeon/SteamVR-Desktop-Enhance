@@ -2,6 +2,17 @@
 
 本项目的变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循语义化版本。
 
+## [1.1.1] - 2026-12-07
+
+### 修复
+- **安装脚本在没有对应盘符的机器上直接崩溃**：`Find-SteamVRBinDir` 会盲扫 `C:`~`G:`，而 `$ErrorActionPreference='Stop'` 下 `Join-Path` 遇到不存在的驱动器（例如没有 F 盘的机器）会抛终止错误，导致安装卡在「定位 SteamVR 目录」这一步并整体失败。改为纯字符串拼接（`Join-ChildPath`）并只探测真实存在的盘符；卸载脚本中的同一份复制粘贴代码一并修复。
+- **诊断工具把正常运行的计划任务误判为「已禁用」**：Task Scheduler 的 `<Settings><Enabled>` 默认值就是 `true`，而 `Register-ScheduledTask` 生成的 XML 通常根本不写该节点。原实现要求显式出现 `<Enabled>true</Enabled>` 才算启用，于是任务明明在运行也会报 `TASK_MISSING_OR_DISABLED`。改为「仅在 `<Settings>` 段内显式出现 `false` 时判定为禁用」，触发器自身的 `<Enabled>` 不再参与判定。
+- **诊断结论会被历史日志污染**：代理日志跨进程、跨版本追加，上一版构建残留的 `IAT SendInput patched` / `connected to helper` 会让新会话的检查误报为正常。现在只统计最近一次 `Input forward: initialized` 之后的日志内容。
+
+### 改进
+- 代理日志增加 1 MB 上限（`_chsize_s` 原地轮转），长期使用不会无限增长。
+- `scripts/build_release.ps1` 的版本号改为从 `src/version.h` 解析，避免打包文件名与二进制实际版本漂移。
+
 ## [1.1.0] - 2026-12-06
 
 ### 新增

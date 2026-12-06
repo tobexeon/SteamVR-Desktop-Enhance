@@ -38,6 +38,12 @@ if errorlevel 1 exit /b 1
 if not exist "..\files" mkdir "..\files"
 
 rem ---------------------------------------------------------------------------
+rem /Brepro keeps the build reproducible: the linker no longer stamps the PE
+rem header and debug directory with the current time, so the same sources always
+rem produce byte-identical binaries and a published SHA256 stays verifiable.
+rem ---------------------------------------------------------------------------
+
+rem ---------------------------------------------------------------------------
 rem 1) dxgi.dll - the transparent proxy (HDR tone mapping + input forwarding)
 rem ---------------------------------------------------------------------------
 ml64 /nologo /c /Fo proxy_asm.obj proxy_asm.asm
@@ -46,7 +52,7 @@ if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W3 /guard:cf /LD ^
    dxgi_proxy.cpp input_forward.cpp proxy_asm.obj ^
    /Fe:..\files\dxgi.dll ^
-   /link /DEF:dxgi_proxy.def /OPT:REF /OPT:ICF
+   /link /DEF:dxgi_proxy.def /OPT:REF /OPT:ICF /Brepro
 if errorlevel 1 exit /b 1
 
 rem ---------------------------------------------------------------------------
@@ -59,7 +65,7 @@ if errorlevel 1 exit /b 1
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W3 /guard:cf ^
    input_helper.cpp input_helper.res ^
    /Fe:..\files\vrdashboard_input_helper.exe ^
-   /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF user32.lib advapi32.lib wintrust.lib crypt32.lib
+   /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /Brepro user32.lib advapi32.lib wintrust.lib crypt32.lib
 if errorlevel 1 exit /b 1
 
 rem ---------------------------------------------------------------------------
@@ -68,7 +74,7 @@ rem ---------------------------------------------------------------------------
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W3 /guard:cf ^
    input_diag.cpp ^
    /Fe:..\files\steamvr_hdr_fix_diag.exe ^
-   /link /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF advapi32.lib
+   /link /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF /Brepro advapi32.lib
 if errorlevel 1 exit /b 1
 
 del /q proxy_asm.obj dxgi_proxy.obj input_forward.obj input_helper.obj input_helper.res input_diag.obj 2>nul

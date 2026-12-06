@@ -1,11 +1,21 @@
-# 一键打包脚本：编译全部产物并生成 dist\SteamVR-Desktop-HDR-Fix-v1.1.0.zip 及 SHA256
+# 一键打包脚本：编译全部产物并生成 dist\SteamVR-Desktop-HDR-Fix-v<版本>.zip 及 SHA256
 $ErrorActionPreference = 'Stop'
-
-$Version = '1.1.0'
-$PackageName = "SteamVR-Desktop-HDR-Fix-v$Version"
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $repoRoot  = Split-Path -Parent $scriptDir
+
+# 版本号以 src\version.h 为唯一来源，避免打包文件名与二进制实际版本漂移
+$versionHeader = Join-Path $repoRoot 'src\version.h'
+$Version = $null
+if (Test-Path -LiteralPath $versionHeader) {
+    $m = Select-String -LiteralPath $versionHeader -Pattern 'kProductVersionA\[\]\s*=\s*"([^"]+)"' -List
+    if ($m) { $Version = $m.Matches[0].Groups[1].Value }
+}
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    throw "无法从 src\version.h 解析版本号：$versionHeader"
+}
+
+$PackageName = "SteamVR-Desktop-HDR-Fix-v$Version"
 
 Write-Host "========================================================" -ForegroundColor Cyan
 Write-Host "  Building $PackageName" -ForegroundColor Cyan

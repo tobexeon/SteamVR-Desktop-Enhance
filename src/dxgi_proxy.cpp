@@ -22,6 +22,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <cwchar>
+#include <io.h>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -95,6 +96,12 @@ void ProxyLog(const char* fmt, ...) {
     std::wstring path = std::wstring(tempDir) + L"steamvr_hdr_fix.log";
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"a") != 0 || !f) return;
+
+    // Bound the file: rotate in place once it passes 1 MB so months of desktop-view
+    // sessions cannot grow it without limit (the diag tool only reads the tail).
+    if (_ftelli64(f) > 1024 * 1024) {
+        _chsize_s(_fileno(f), 0);
+    }
 
     SYSTEMTIME st{};
     GetLocalTime(&st);

@@ -154,6 +154,15 @@ function Install-InputHelper {
     Write-Host '  - 已在配置中启用 enable_admin_input=1'
 }
 
+# 纯字符串拼接路径，不经过 PowerShell 提供程序。
+# 关键：$ErrorActionPreference='Stop' 时 Join-Path 遇到不存在的盘符（例如没有 F 盘的机器）
+# 会抛终止错误，而本脚本必须能盲扫 C~G 盘，所以这里不能用 Join-Path。
+function Join-ChildPath {
+    param([string]$Base, [string]$Child)
+    if ([string]::IsNullOrWhiteSpace($Base)) { return '' }
+    return ($Base.TrimEnd('\') + '\' + $Child.TrimStart('\'))
+}
+
 function Find-SteamVRBinDir {
     $candidates = New-Object System.Collections.Generic.List[string]
 
@@ -168,17 +177,17 @@ function Find-SteamVRBinDir {
     }
 
     foreach ($sp in ($steamPaths | Select-Object -Unique)) {
-        $d = Join-Path $sp 'steamapps\common\SteamVR\bin\win64'
+        $d = Join-ChildPath $sp 'steamapps\common\SteamVR\bin\win64'
         if (-not $candidates.Contains($d)) { $candidates.Add($d) }
 
-        $vdf = Join-Path $sp 'steamapps\libraryfolders.vdf'
+        $vdf = Join-ChildPath $sp 'steamapps\libraryfolders.vdf'
         if (Test-Path -LiteralPath $vdf) {
             try {
                 $content = Get-Content -LiteralPath $vdf -Raw -ErrorAction SilentlyContinue
                 $matches = [regex]::Matches($content, '"path"\s+"([^"]+)"')
                 foreach ($m in $matches) {
                     $lib = $m.Groups[1].Value -replace '\\\\', '\'
-                    $d2 = Join-Path $lib 'steamapps\common\SteamVR\bin\win64'
+                    $d2 = Join-ChildPath $lib 'steamapps\common\SteamVR\bin\win64'
                     if (-not $candidates.Contains($d2)) { $candidates.Add($d2) }
                 }
             } catch {}
@@ -187,6 +196,8 @@ function Find-SteamVRBinDir {
 
     # 2. 检查常见盘符路径
     foreach ($drive in @('C', 'D', 'E', 'F', 'G')) {
+        # 只探测真实存在的盘符（光驱盘符、未挂载的盘符跳过）
+        if (-not (Test-Path -LiteralPath "${drive}:\")) { continue }
         foreach ($sub in @(
             "${drive}:\Program Files (x86)\Steam\steamapps\common\SteamVR\bin\win64",
             "${drive}:\Steam\steamapps\common\SteamVR\bin\win64",
@@ -198,7 +209,7 @@ function Find-SteamVRBinDir {
 
     $valid = @()
     foreach ($dir in $candidates) {
-        if ((Test-Path -LiteralPath (Join-Path $dir 'vrdashboard.exe')) -and -not ($valid -contains $dir)) {
+        if ((Test-Path -LiteralPath (Join-ChildPath $dir 'vrdashboard.exe')) -and -not ($valid -contains $dir)) {
             $valid += $dir
         }
     }
@@ -223,9 +234,9 @@ function Find-SteamVRBinDir {
     Write-Host '请输入 SteamVR 目录路径（例如 D:\SteamLibrary\steamapps\common\SteamVR，可直接拖入文件夹）：'
     $manual = (Read-Host 'SteamVR 目录').Trim().Trim('"')
     if ($manual) {
-        if (Test-Path -LiteralPath (Join-Path $manual 'vrdashboard.exe')) { return $manual }
-        $sub = Join-Path $manual 'bin\win64'
-        if (Test-Path -LiteralPath (Join-Path $sub 'vrdashboard.exe')) { return $sub }
+        if (Test-Path -LiteralPath (Join-ChildPath $manual 'vrdashboard.exe')) { return $manual }
+        $sub = Join-ChildPath $manual 'bin\win64'
+        if (Test-Path -LiteralPath (Join-ChildPath $sub 'vrdashboard.exe')) { return $sub }
     }
     throw "未在指定路径找到 SteamVR 的 vrdashboard.exe：$manual"
 }
