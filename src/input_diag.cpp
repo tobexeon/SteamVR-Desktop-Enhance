@@ -549,7 +549,8 @@ LogSummary InspectLogs(std::wstring& outProxyLogPath, std::wstring& outHelperLog
         static const char kSessionMarker[] = "Input forward: initialized";
         const size_t lastSession = raw.rfind(kSessionMarker);
         const std::string view = (lastSession == std::string::npos) ? raw : raw.substr(lastSession);
-        s.iatPatched = view.find("IAT SendInput patched") != std::string::npos;
+        s.iatPatched = view.find("SendInput IAT hooked in") != std::string::npos ||
+                       view.find("IAT SendInput patched") != std::string::npos;
         s.firstIntercepted = view.find("first intercepted call") != std::string::npos;
         s.pipeConnected = view.find("connected to helper") != std::string::npos;
         s.helperNotReachable = view.find("helper not reachable") != std::string::npos;

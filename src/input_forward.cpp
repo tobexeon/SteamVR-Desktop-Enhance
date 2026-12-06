@@ -49,7 +49,10 @@ PFN_SendInput g_user32SendInput = nullptr;
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_enabled{false};         // steamvr_hdr_fix.ini [Input] enable_admin_input
 std::atomic<bool> g_helperReady{false};     // pipe connected + handshake accepted
-std::atomic<bool> g_vrdesktopPatched{false};
+// Number of loaded modules whose USER32!SendInput import slot points at our hook.
+// SteamVR ships two interchangeable desktop-view modules and which one is loaded
+// varies by build, so every importer is hooked instead of a single fixed name.
+std::atomic<int> g_patchedModules{0};
 
 HANDLE g_wakeEvent = nullptr;
 HANDLE g_stopEvent = nullptr;
@@ -437,25 +440,53 @@ bool PatchImportSlot(HMODULE module, const char* importDll, const char* function
 
 UINT WINAPI Hooked_SendInput(UINT cInputs, LPINPUT pInputs, int cbSize);
 
-// Called from the DLL notification callback, i.e. while the loader lock is held:
-// no logging, no allocation, no LoadLibrary, no thread creation here.
-bool PatchVrdesktopLocked(HMODULE module) {
+// SteamVR ships two interchangeable desktop-view modules: vrdesktop.dll, and
+// vrdesktop_graphics_capture.dll when the capture path is split out. Both import
+// USER32!SendInput and both carry the same "SendInput failed" string, so pinning
+// the hook to one hard-coded module name silently misses the other - the pipe and
+// the helper look healthy while nothing is ever intercepted. Hook every importer.
+//
+// Called with the loader lock held (DLL notification): no logging, no allocation,
+// no LoadLibrary, no thread creation in here.
+bool PatchModuleLocked(HMODULE module) {
     if (!module) return false;
     return PatchImportSlot(module, "USER32.dll", "SendInput",
                            reinterpret_cast<void*>(&Hooked_SendInput),
                            reinterpret_cast<void**>(&g_origSendInput));
 }
 
-void PatchVrdesktopIfLoaded() {
-    if (g_vrdesktopPatched.load(std::memory_order_acquire)) return;
-    HMODULE module = GetModuleHandleW(L"vrdesktop.dll");
-    if (!module) return;
-    if (PatchVrdesktopLocked(module)) {
-        g_vrdesktopPatched.store(true, std::memory_order_release);
-        g_pendingLogFlags.fetch_or(kLogPatchOk);
-    } else {
-        g_pendingLogFlags.fetch_or(kLogPatchFailed);
+using PFN_EnumProcessModules = BOOL(WINAPI*)(HANDLE, HMODULE*, DWORD, LPDWORD);
+using PFN_GetModuleBaseNameW = DWORD(WINAPI*)(HANDLE, HMODULE, LPWSTR, DWORD);
+
+// Full sweep of the current module list. Runs on the sender thread (never inside
+// the loader lock), so it may allocate and build the log string.
+int PatchAllLoadedModules(std::wstring* patchedNames) {
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (!kernel32) return 0;
+    auto enumFn = reinterpret_cast<PFN_EnumProcessModules>(
+        GetProcAddress(kernel32, "K32EnumProcessModules"));
+    auto nameFn = reinterpret_cast<PFN_GetModuleBaseNameW>(
+        GetProcAddress(kernel32, "K32GetModuleBaseNameW"));
+    if (!enumFn) return 0;
+
+    HMODULE modules[768] = {};
+    DWORD needed = 0;
+    if (!enumFn(GetCurrentProcess(), modules, sizeof(modules), &needed)) return 0;
+
+    const DWORD count = needed / sizeof(HMODULE);
+    int patched = 0;
+    for (DWORD i = 0; i < count && i < 768; ++i) {
+        if (!PatchModuleLocked(modules[i])) continue;
+        ++patched;
+        if (patchedNames && nameFn) {
+            wchar_t name[MAX_PATH] = {};
+            if (nameFn(GetCurrentProcess(), modules[i], name, MAX_PATH) > 0) {
+                if (!patchedNames->empty()) *patchedNames += L", ";
+                *patchedNames += name;
+            }
+        }
     }
+    return patched;
 }
 
 // LdrRegisterDllNotification (ntdll, stable since Windows 7). The NT structures
@@ -470,8 +501,8 @@ struct LdrDllNotificationData {
     ULONG Flags;
     const NtUnicodeString* FullDllName;
     const NtUnicodeString* BaseDllName;
-    PVOID Reserved1;
-    PVOID Reserved2;
+    PVOID DllBase;
+    PVOID SizeOfImage;
     PVOID Reserved3;
     PVOID Reserved4;
     PVOID Reserved5;
@@ -484,25 +515,21 @@ constexpr ULONG kDllNotificationReasonLoaded = 1;
 constexpr ULONG kDllNotificationReasonUnloaded = 2;
 
 VOID NTAPI OnDllNotification(ULONG reason, const LdrDllNotificationData* data, PVOID) {
-    if (!data || !data->BaseDllName || !data->BaseDllName->Buffer) return;
-
-    const NtUnicodeString* name = data->BaseDllName;
-    static const wchar_t kTarget[] = L"vrdesktop.dll";
-    constexpr size_t kTargetLen = (sizeof(kTarget) / sizeof(wchar_t)) - 1;
-    if (name->Length != kTargetLen * sizeof(wchar_t)) return;
-    if (_wcsnicmp(name->Buffer, kTarget, kTargetLen) != 0) return;
+    if (!data) return;
+    HMODULE module = reinterpret_cast<HMODULE>(data->DllBase);
+    if (!module) return;
 
     if (reason == kDllNotificationReasonLoaded) {
-        HMODULE module = GetModuleHandleW(L"vrdesktop.dll");
-        if (module && PatchVrdesktopLocked(module)) {
-            g_vrdesktopPatched.store(true, std::memory_order_release);
+        // Try every newly loaded module, not just the desktop-view one: the hook is
+        // a no-op for modules that do not import USER32!SendInput.
+        if (PatchModuleLocked(module)) {
+            g_patchedModules.fetch_add(1, std::memory_order_relaxed);
             g_pendingLogFlags.fetch_or(kLogPatchOk);
-        } else {
-            g_pendingLogFlags.fetch_or(kLogPatchFailed);
         }
     } else if (reason == kDllNotificationReasonUnloaded) {
-        g_vrdesktopPatched.store(false, std::memory_order_release);
-        g_origSendInput = nullptr;
+        // The module carrying the hook may be gone and a replacement may already be
+        // loaded, so force a full sweep on the next housekeeping tick.
+        g_patchedModules.store(0, std::memory_order_release);
         g_releaseAllRequested.store(true, std::memory_order_relaxed);
         g_pendingLogFlags.fetch_or(kLogUnloaded);
         SetEvent(g_wakeEvent);
@@ -773,9 +800,11 @@ void ReloadConfig(bool logChange) {
 
 void FlushPendingLogs() {
     const uint32_t flags = g_pendingLogFlags.exchange(0);
-    if (flags & kLogPatchOk) ProxyLog("vrdesktop.dll IAT SendInput patched");
-    if (flags & kLogPatchFailed) ProxyLog("vrdesktop.dll loaded but SendInput IAT patch failed");
-    if (flags & kLogUnloaded) ProxyLog("vrdesktop.dll unloaded, hook state cleared");
+    if (flags & kLogPatchOk) {
+        ProxyLog("SendInput IAT hooked in %d module(s) - hook is live",
+                 g_patchedModules.load(std::memory_order_relaxed));
+    }
+    if (flags & kLogUnloaded) ProxyLog("desktop view module unloaded, hook re-armed");
     if (flags & kLogFirstCall) {
         ProxyLog("Hooked_SendInput: first intercepted call (cInputs=%u) - hook is live",
                  g_firstCallInputs.load(std::memory_order_relaxed));
@@ -794,7 +823,9 @@ DWORD WINAPI SenderThread(LPVOID) {
     ULONGLONG lastHousekeeping = 0;
     ULONGLONG lastConfigCheck = 0;
     ULONGLONG lastConfigWrite = 0;
+    const ULONGLONG startedAt = GetTickCount64();
     bool warnedNoHelper = false;
+    bool diagnosedNoImporter = false;
 
     for (;;) {
         if (WaitForSingleObject(g_stopEvent, 0) == WAIT_OBJECT_0) break;
@@ -807,7 +838,20 @@ DWORD WINAPI SenderThread(LPVOID) {
 
         if (now - lastHousekeeping >= 2000) {
             lastHousekeeping = now;
-            if (!g_vrdesktopPatched.load(std::memory_order_acquire)) PatchVrdesktopIfLoaded();
+            if (g_patchedModules.load(std::memory_order_acquire) == 0) {
+                std::wstring names;
+                const int patched = PatchAllLoadedModules(&names);
+                if (patched > 0) {
+                    g_patchedModules.store(patched, std::memory_order_release);
+                    ProxyLog("SendInput IAT hooked in %d module(s): %ls", patched, names.c_str());
+                } else if (!diagnosedNoImporter && now - startedAt >= 6000) {
+                    // Never fail silently again: if nothing has been hooked a few
+                    // seconds in, say so instead of looking healthy in the logs.
+                    diagnosedNoImporter = true;
+                    ProxyLog("Input forward: no module in this process imports USER32!SendInput yet; "
+                             "waiting for the SteamVR desktop-view module to load");
+                }
+            }
         }
 
         if (now - lastConfigCheck >= 1500) {
@@ -988,7 +1032,14 @@ void InputForwardInitialize() {
              g_enabled.load() ? "expected" : "not requested");
 
     RegisterDllNotification();
-    PatchVrdesktopIfLoaded();
+    {
+        std::wstring names;
+        const int patched = PatchAllLoadedModules(&names);
+        if (patched > 0) {
+            g_patchedModules.store(patched, std::memory_order_release);
+            ProxyLog("SendInput IAT hooked in %d module(s): %ls", patched, names.c_str());
+        }
+    }
     FlushPendingLogs();
 
     g_senderThread = CreateThread(nullptr, 0, &SenderThread, nullptr, 0, nullptr);

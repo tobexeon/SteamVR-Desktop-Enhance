@@ -2,6 +2,16 @@
 
 本项目的变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循语义化版本。
 
+## [1.1.2] - 2026-12-07
+
+### 修复
+- **桌面视图仍然无法操作管理员窗口：钩子打在了错误的模块上**。此前把 `SendInput` 的 IAT 钩子写死在 `vrdesktop.dll`。SteamVR 实际有两个可互换的桌面视图模块——`vrdesktop.dll` 与 `vrdesktop_graphics_capture.dll`（拆分捕获路径时使用），两者都导入 `USER32!SendInput`、都含 `SendInput failed` 字符串。本机加载的是后者，于是钩子从未安装：日志里管道连上了、helper 验签通过、HDR 也生效，唯独没有任何拦截记录。
+  现在改为枚举进程内全部模块，凡导入 `USER32!SendInput` 的模块一律打钩，并在日志里点名（`SendInput IAT hooked in N module(s): <模块名>`）；之后加载的模块由 `LdrRegisterDllNotification` 补齐。
+- **钩子静默失败**。原先 `GetModuleHandleW("vrdesktop.dll")` 返回空时一行日志都不写，故障表现是“一切看起来正常但完全不生效”。现在若 6 秒内没有任何模块被钩住，会明确记录一条等待桌面视图模块加载的提示。
+
+### 改进
+- 诊断工具同时识别新旧两种钩子日志关键字，避免升级后误判为未安装。
+
 ## [1.1.1] - 2026-12-07
 
 ### 修复
