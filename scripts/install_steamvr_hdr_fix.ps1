@@ -1,12 +1,157 @@
 ﻿# SteamVR 桌面视图 HDR 颜色修复 - 一键安装脚本
 # 仅部署透明代理 dxgi.dll（不修改 SteamVR 任何原版文件）及配置文件 steamvr_hdr_fix.ini
+# 可选：部署「管理员窗口可操作」功能所需的提权辅助进程 + 计划任务
+
+param(
+    [switch]$EnableAdminInput,
+    [switch]$DisableAdminInput
+)
 
 $ErrorActionPreference = 'Stop'
+
+$HelperTaskName = 'SteamVRHdrFixInputHelper'
+$HelperRegKey   = 'HKLM:\SOFTWARE\SteamVRHdrFix'
 
 function Test-IsAdmin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object Security.Principal.WindowsPrincipal($identity)
     return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+# 取交互桌面用户的账号名：安装器可能被「另一个管理员账号」提权运行，
+# 而计划任务必须挂在真正登录的那个用户下才会随登录启动。
+function Get-InteractiveUserName {
+    try {
+        $explorer = Get-CimInstance Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop |
+                    Select-Object -First 1
+        if ($explorer) {
+            $owner = Invoke-CimMethod -InputObject $explorer -MethodName GetOwner -ErrorAction Stop
+            if ($owner -and $owner.User) { return "$($owner.Domain)\$($owner.User)" }
+        }
+    } catch {}
+    return [Security.Principal.WindowsIdentity]::GetCurrent().Name
+}
+
+function Set-IniValue {
+    param([string]$Path, [string]$Section, [string]$Key, [string]$Value)
+
+    $lines = @()
+    if (Test-Path -LiteralPath $Path) {
+        $lines = @(Get-Content -LiteralPath $Path -Encoding Unicode)
+    }
+
+    $out = New-Object System.Collections.Generic.List[string]
+    $inSection = $false
+    $sectionFound = $false
+    $keyWritten = $false
+
+    foreach ($line in $lines) {
+        $trim = $line.Trim()
+        if ($trim -match '^\[(.+)\]$') {
+            if ($inSection -and -not $keyWritten) { $out.Add("$Key=$Value"); $keyWritten = $true }
+            $inSection = ($matches[1] -ieq $Section)
+            if ($inSection) { $sectionFound = $true }
+            $out.Add($line)
+            continue
+        }
+        if ($inSection -and $trim -match ('^\s*' + [regex]::Escape($Key) + '\s*=')) {
+            $out.Add("$Key=$Value")
+            $keyWritten = $true
+            continue
+        }
+        $out.Add($line)
+    }
+    if ($inSection -and -not $keyWritten) { $out.Add("$Key=$Value"); $keyWritten = $true }
+    if (-not $sectionFound) {
+        $out.Add('')
+        $out.Add("[$Section]")
+        $out.Add("$Key=$Value")
+    }
+
+    Set-Content -LiteralPath $Path -Value $out -Encoding Unicode
+}
+
+function Remove-InputHelper {
+    param([string]$HelperDir)
+
+    if (Get-ScheduledTask -TaskName $HelperTaskName -ErrorAction SilentlyContinue) {
+        try { Stop-ScheduledTask -TaskName $HelperTaskName -ErrorAction SilentlyContinue } catch {}
+        try { Unregister-ScheduledTask -TaskName $HelperTaskName -Confirm:$false -ErrorAction Stop } catch {}
+        Write-Host "  - 已移除计划任务：$HelperTaskName"
+    }
+    Get-Process -Name 'vrdashboard_input_helper' -ErrorAction SilentlyContinue |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+    # 只删辅助进程本体，保留目录（诊断工具也装在这里，用户选择「不启用」时不应被一起删掉）
+    $helperExe = if ($HelperDir) { Join-Path $HelperDir 'vrdashboard_input_helper.exe' } else { $null }
+    if ($helperExe -and (Test-Path -LiteralPath $helperExe)) {
+        Remove-Item -LiteralPath $helperExe -Force -ErrorAction SilentlyContinue
+        Write-Host "  - 已移除辅助进程：$helperExe"
+    }
+    if (Test-Path -LiteralPath $HelperRegKey) {
+        Remove-Item -LiteralPath $HelperRegKey -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Install-InputHelper {
+    param([string]$ModuleRoot, [string]$BinDir, [string]$IniPath)
+
+    $srcExe = Join-Path $ModuleRoot 'files\vrdashboard_input_helper.exe'
+    if (-not (Test-Path -LiteralPath $srcExe)) {
+        Write-Host "  ! 未找到 $srcExe，跳过管理员输入功能。" -ForegroundColor Yellow
+        Write-Host "    请重新运行 src\build.cmd 生成完整产物，或下载完整压缩包。" -ForegroundColor Yellow
+        Set-IniValue -Path $IniPath -Section 'Input' -Key 'enable_admin_input' -Value '0'
+        return
+    }
+
+    $helperDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'SteamVR-HDR-Fix'
+    $helperExe = Join-Path $helperDir 'vrdashboard_input_helper.exe'
+
+    # 辅助进程必须以高完整性运行，若放在用户可写的 Steam 库目录里，
+    # 任何普通进程都能替换它并借计划任务提权，因此固定放 Program Files。
+    if (-not (Test-Path -LiteralPath $helperDir)) {
+        New-Item -ItemType Directory -Path $helperDir -Force | Out-Null
+    }
+    Get-Process -Name 'vrdashboard_input_helper' -ErrorAction SilentlyContinue |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
+    Copy-Item -LiteralPath $srcExe -Destination $helperExe -Force
+    Write-Host "  - 已部署辅助进程：$helperExe"
+
+    # 白名单：只有这个路径下的 vrdashboard.exe 才能连上辅助进程（HKLM 对普通用户只读）
+    $clientPath = Join-Path $BinDir 'vrdashboard.exe'
+    if (-not (Test-Path -LiteralPath $HelperRegKey)) {
+        New-Item -Path $HelperRegKey -Force | Out-Null
+    }
+    New-ItemProperty -Path $HelperRegKey -Name 'AllowedClientPath' -Value $clientPath `
+        -PropertyType String -Force | Out-Null
+    Write-Host "  - 已登记允许的客户端：$clientPath"
+
+    $userName = Get-InteractiveUserName
+    $action = New-ScheduledTaskAction -Execute $helperExe -WorkingDirectory $helperDir
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $userName
+    $principal = New-ScheduledTaskPrincipal -UserId $userName -LogonType Interactive -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+        -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -MultipleInstances IgnoreNew `
+        -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) `
+        -StartWhenAvailable
+
+    Register-ScheduledTask -TaskName $HelperTaskName -Action $action -Trigger $trigger `
+        -Principal $principal -Settings $settings -Force `
+        -Description 'SteamVR 桌面视图 HDR 修复 - 管理员窗口输入辅助进程' | Out-Null
+    Write-Host "  - 已注册计划任务：$HelperTaskName（用户 $userName，最高权限，登录自启）"
+
+    Start-ScheduledTask -TaskName $HelperTaskName
+    Start-Sleep -Milliseconds 800
+    if (Get-Process -Name 'vrdashboard_input_helper' -ErrorAction SilentlyContinue) {
+        Write-Host '  - 辅助进程已启动' -ForegroundColor Green
+    } else {
+        Write-Host '  ! 辅助进程未能启动，请查看任务计划程序与 %TEMP%\vrdashboard_input_helper.log' -ForegroundColor Yellow
+    }
+
+    Set-IniValue -Path $IniPath -Section 'Input' -Key 'enable_admin_input' -Value '1'
+    Write-Host '  - 已在配置中启用 enable_admin_input=1'
 }
 
 function Find-SteamVRBinDir {
@@ -106,9 +251,9 @@ try {
     }
 
     $binDir = Find-SteamVRBinDir
-    Write-Host "[1/4] 已定位 SteamVR 目录：$binDir" -ForegroundColor Green
+    Write-Host "[1/5] 已定位 SteamVR 目录：$binDir" -ForegroundColor Green
 
-    Write-Host '[2/4] 检查 SteamVR 桌面进程状态...' -ForegroundColor Cyan
+    Write-Host '[2/5] 检查 SteamVR 桌面进程状态...' -ForegroundColor Cyan
     $running = @(Get-Process -Name 'vrdashboard','vrmonitor','vrserver','vrcompositor' -ErrorAction SilentlyContinue)
     if ($running.Count -gt 0) {
         Write-Host '  - 检测到 SteamVR 正在运行，正在关闭 vrdashboard 以便更新文件...' -ForegroundColor Yellow
@@ -116,7 +261,7 @@ try {
         Start-Sleep -Seconds 2
     }
 
-    Write-Host '[3/4] 正在部署透明代理 dxgi.dll...' -ForegroundColor Cyan
+    Write-Host '[3/5] 正在部署透明代理 dxgi.dll...' -ForegroundColor Cyan
     $dstDll = Join-Path $binDir 'dxgi.dll'
     $bakDll = Join-Path $binDir 'dxgi.dll.orig.bak'
 
@@ -140,7 +285,7 @@ try {
     Copy-Item -LiteralPath $srcDll -Destination $dstDll -Force
     Write-Host "  - 已写入：$dstDll"
 
-    Write-Host '[4/4] 正在检查配置文件 steamvr_hdr_fix.ini...' -ForegroundColor Cyan
+    Write-Host '[4/5] 正在检查配置文件 steamvr_hdr_fix.ini...' -ForegroundColor Cyan
     $dstIni = Join-Path $binDir 'steamvr_hdr_fix.ini'
     if (Test-Path -LiteralPath $dstIni) {
         Write-Host "  - 检测到已存在配置文件，保留你原有的自定义设置：$dstIni" -ForegroundColor Yellow
@@ -168,9 +313,57 @@ highlight_desat=0.35
 enable_icc=0
 icc_strength=0.6
 icc_path=
+
+[Input]
+; enable_admin_input:
+;   0 = 关闭（默认）：桌面视图无法操作“以管理员身份运行”的窗口（Windows UIPI 限制）
+;   1 = 启用：通过高完整性辅助进程转发输入，桌面视图可以正常点击/输入管理员窗口
+;   需要先运行本安装脚本并同意部署辅助进程，否则此项无效（日志会提示 helper not reachable）
+enable_admin_input=0
 "@
         Set-Content -LiteralPath $dstIni -Value $defaultIni -Encoding Unicode
         Write-Host "  - 已创建默认配置（UTF-16 LE）：$dstIni"
+    }
+
+    Write-Host '[5/5] 管理员窗口输入功能（可选）...' -ForegroundColor Cyan
+    Write-Host ''
+    Write-Host '  说明：SteamVR 桌面视图运行在普通权限下，Windows 的 UIPI 机制会拦截'
+    Write-Host '        发往“以管理员身份运行”窗口的鼠标键盘输入，所以任务管理器、'
+    Write-Host '        管理员 cmd 等窗口目前只能看不能点。'
+    Write-Host '  启用后：安装一个高完整性常驻辅助进程（计划任务，登录自启，不弹 UAC），'
+    Write-Host '        仅转发真正发往管理员窗口的那部分输入，普通窗口与游戏完全不受影响。'
+    Write-Host ''
+    Write-Host '  代价：系统中会多一个常驻的提权进程，并写入计划任务与 HKLM 注册表项，'
+    Write-Host '        卸载脚本会完整清除。' -ForegroundColor DarkGray
+    Write-Host ''
+
+    $helperDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'SteamVR-HDR-Fix'
+    $wantInput = $false
+    if ($EnableAdminInput) {
+        $wantInput = $true
+    } elseif ($DisableAdminInput) {
+        $wantInput = $false
+    } else {
+        $answer = Read-Host '  是否启用「可操作管理员窗口」功能？[y/N]（推荐输入 y 启用）'
+        $wantInput = ($answer -match '^\s*(y|yes|是)\s*$')
+    }
+
+    if ($wantInput) {
+        Install-InputHelper -ModuleRoot $moduleRoot -BinDir $binDir -IniPath $dstIni
+    } else {
+        Remove-InputHelper -HelperDir $helperDir
+        Set-IniValue -Path $dstIni -Section 'Input' -Key 'enable_admin_input' -Value '0'
+        Write-Host '  - 未启用管理员窗口输入功能（enable_admin_input=0）'
+    }
+
+    $srcDiag = Join-Path $moduleRoot 'files\steamvr_hdr_fix_diag.exe'
+    $dstDiag = Join-Path $helperDir 'steamvr_hdr_fix_diag.exe'
+    if (Test-Path -LiteralPath $srcDiag) {
+        if (-not (Test-Path -LiteralPath $helperDir)) {
+            New-Item -ItemType Directory -Path $helperDir -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $srcDiag -Destination $dstDiag -Force
+        Write-Host "  - 已部署诊断工具：$dstDiag"
     }
 
     Write-Host ''
@@ -182,6 +375,17 @@ icc_path=
     Write-Host '  2. 运行日志位于：%TEMP%\steamvr_hdr_fix.log'
     Write-Host '  3. 如需切换电影/平衡模式或套用个人 HDR .icc 校色文件，编辑以下文件保存后 2 秒内实时生效：'
     Write-Host "     $dstIni"
+    if ($wantInput) {
+        Write-Host '  4. 管理员窗口输入辅助进程日志：%TEMP%\vrdashboard_input_helper.log'
+        Write-Host '     如需临时关闭该功能，把 ini 里的 enable_admin_input 改成 0 即可（2 秒内生效）。'
+    }
+    if (Test-Path -LiteralPath $dstDiag) {
+        Write-Host ''
+        Write-Host '-------------------- 安装后自检结果 --------------------' -ForegroundColor Cyan
+        & $dstDiag --steamvr $binDir
+        $global:LASTEXITCODE = 0
+        Write-Host '--------------------------------------------------------' -ForegroundColor Cyan
+    }
     Write-Host ''
 } catch {
     Write-Host ''

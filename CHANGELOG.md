@@ -1,0 +1,26 @@
+# 更新日志
+
+本项目的变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循语义化版本。
+
+## [1.1.0] - 2026-12-06
+
+### 新增
+- **可选「桌面视图可操作管理员窗口」功能**：
+  - 新增高完整性常驻输入辅助进程 `vrdashboard_input_helper.exe`（由计划任务 `SteamVRHdrFixInputHelper` 以当前交互用户 `RunLevel=Highest` 登录自启，不弹 UAC），并固定部署在受管理员 ACL 保护的 `%ProgramFiles%\SteamVR-HDR-Fix\` 目录。
+  - 新增客户端输入转发模块（`src/input_forward.cpp`）：仅在 `vrdashboard.exe` 内通过 `LdrRegisterDllNotification` 对 `vrdesktop.dll` 的 `USER32!SendInput` IAT 槽位做幂等钩子；仅当前台窗口或光标目标窗口属于高完整性/受保护进程（或当前存在未抬起的粘滞按压态）时，才通过消息模式命名管道异步转发给辅助进程；普通窗口与游戏 100% 走原版 `SendInput`。
+  - 多重安全加固与防卡键：客户端路径写死在只读 `HKLM\SOFTWARE\SteamVRHdrFix\AllowedClientPath`、Valve Authenticode 签名校验、同用户 SID / 同会话检验、服务端双向验证、拒绝非 `Default` 安全桌面、拖拽跨窗口按压粘滞及断线/卸载自动补发 `UP` 事件。
+- **只读诊断工具 `steamvr_hdr_fix_diag.exe`**：无需佩戴头显即可一键检查 SteamVR 路径、代理 DLL 特征、INI 开关、HKLM 白名单、辅助进程运行态、计划任务 XML 与日志关键字，并输出明确的 `VERDICT` 与下一步建议。
+- **独立发布打包脚本 `scripts/build_release.ps1`**：自动构建并生成 `dist\SteamVR-Desktop-HDR-Fix-v1.1.0.zip` 与 SHA256。
+- **统一版本横幅**：新增 `src/version.h`，`dxgi.dll`、`vrdashboard_input_helper.exe` 与 `steamvr_hdr_fix_diag.exe` 启动时统一输出 `1.1.0` 版本信息。
+
+### 改进
+- `src/build.cmd` 改用 `vswhere.exe` 自动探测 MSVC 工具链（兼容 Visual Studio 2022/2026 及独立 Build Tools），全二进制启用 `/guard:cf`（Control Flow Guard）与静态 CRT（`/MT`）。
+- `scripts/install_steamvr_hdr_fix.ps1` 支持 `-EnableAdminInput` / `-DisableAdminInput` 无人值守参数，使用交互桌面用户身份注册计划任务，并在安装结束前自动运行一次诊断工具。
+- `scripts/uninstall_steamvr_hdr_fix.ps1` 优先无条件清理计划任务、辅助进程、`%ProgramFiles%\SteamVR-HDR-Fix\` 与 `HKLM\SOFTWARE\SteamVRHdrFix`，不再因找不到 SteamVR 目录而残留提权组件。
+
+## [1.0.0] - 2026-12-05
+
+### 新增
+- 首发发布轻量级 x64 透明代理 `dxgi.dll`（仅在 `vrdashboard.exe` / `DesktopPlus.exe` 内激活，对其余进程 100% 透传系统 `C:\Windows\System32\dxgi.dll`）。
+- 自动将 HDR 显示器上的 `IDXGIOutput1::DuplicateOutput` 升级为 `IDXGIOutput5::DuplicateOutput1`（FP16 scRGB / 10-bit），实时读取 Windows SDR 内容亮度，执行亮度保持型广色域压缩 + ITU-R BT.2390 EETF 色调映射 + 可选 Windows HDR Calibration `.icc`（`MHC2`）校色矩阵 + 8-bit 三角抖动。
+- 支持 `steamvr_hdr_fix.ini`（UTF-16 LE）~1.5 秒实时热重载及一键安装 / 卸载脚本。

@@ -1,7 +1,10 @@
 ﻿# SteamVR 桌面视图 HDR 颜色修复 - 一键卸载脚本
-# 移除代理 dxgi.dll 和 steamvr_hdr_fix.ini，完全恢复原始状态
+# 移除代理 dxgi.dll、steamvr_hdr_fix.ini、管理员输入辅助进程、诊断工具及其计划任务/注册表项
 
 $ErrorActionPreference = 'Stop'
+
+$HelperTaskName = 'SteamVRHdrFixInputHelper'
+$HelperRegKey   = 'HKLM:\SOFTWARE\SteamVRHdrFix'
 
 function Test-IsAdmin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -93,14 +96,52 @@ if (-not (Test-IsAdmin)) {
 }
 
 try {
-    $binDir = Find-SteamVRBinDir
-    Write-Host "[1/3] 已定位 SteamVR 目录：$binDir" -ForegroundColor Green
+    # 先无条件清理提权组件：即使 SteamVR 已被卸载/移动，也不能把计划任务和
+    # 高完整性进程留在系统里。
+    Write-Host '[1/4] 关闭并移除输入辅助进程与诊断工具...' -ForegroundColor Cyan
+    if (Get-ScheduledTask -TaskName $HelperTaskName -ErrorAction SilentlyContinue) {
+        try { Stop-ScheduledTask -TaskName $HelperTaskName -ErrorAction SilentlyContinue } catch {}
+        try { Unregister-ScheduledTask -TaskName $HelperTaskName -Confirm:$false -ErrorAction Stop } catch {}
+        Write-Host "  - 已注销计划任务：$HelperTaskName"
+    }
+    Get-Process -Name 'vrdashboard_input_helper' -ErrorAction SilentlyContinue |
+        Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name 'vrdashboard_input_helper' -ErrorAction SilentlyContinue |
+        Wait-Process -Timeout 5 -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 300
 
-    Write-Host '[2/3] 关闭 SteamVR 桌面进程以便解锁文件...' -ForegroundColor Cyan
-    Get-Process -Name 'vrdashboard' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
+    $helperDir = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'SteamVR-HDR-Fix'
+    if (Test-Path -LiteralPath $helperDir) {
+        Remove-Item -LiteralPath $helperDir -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $helperDir) {
+            Write-Host "  ! 无法完全删除 $helperDir（可能仍被占用），请重启后手动删除" -ForegroundColor Yellow
+        } else {
+            Write-Host "  - 已删除：$helperDir"
+        }
+    }
+    if (Test-Path -LiteralPath $HelperRegKey) {
+        Remove-Item -LiteralPath $HelperRegKey -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Host "  - 已删除注册表项：$HelperRegKey"
+    }
 
-    Write-Host '[3/3] 正在移除补丁文件...' -ForegroundColor Cyan
+    Write-Host '[2/4] 定位 SteamVR 目录...' -ForegroundColor Cyan
+    $binDir = $null
+    try {
+        $binDir = Find-SteamVRBinDir
+        Write-Host "  - 已定位：$binDir" -ForegroundColor Green
+    } catch {
+        Write-Host '  ! 未找到 SteamVR 目录，跳过 dxgi.dll / ini 的清理（提权组件已清理完毕）' -ForegroundColor Yellow
+    }
+
+    if ($binDir) {
+        Get-Process -Name 'vrdashboard' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 1
+    }
+
+    Write-Host '[3/4] 正在移除补丁文件...' -ForegroundColor Cyan
+    if (-not $binDir) {
+        Write-Host '  - 跳过（无 SteamVR 目录）'
+    } else {
     $dstDll = Join-Path $binDir 'dxgi.dll'
     $bakDll = Join-Path $binDir 'dxgi.dll.orig.bak'
     $dstIni = Join-Path $binDir 'steamvr_hdr_fix.ini'
@@ -121,7 +162,9 @@ try {
         Remove-Item -LiteralPath $dstIni -Force
         Write-Host "  - 已删除：$dstIni"
     }
+    }
 
+    Write-Host '[4/4] 清理完成。' -ForegroundColor Cyan
     Write-Host ''
     Write-Host '========================================================' -ForegroundColor Green
     Write-Host '  卸载完成！SteamVR 已恢复原始状态。' -ForegroundColor Green

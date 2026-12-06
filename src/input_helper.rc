@@ -1,0 +1,2 @@
+// Embeds input_helper.manifest as the application manifest (RT_MANIFEST = 24).
+1 24 "input_helper.manifest"

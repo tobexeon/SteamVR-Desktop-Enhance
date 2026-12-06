@@ -28,6 +28,9 @@
 
 #pragma comment(lib, "user32.lib")
 
+#include "proxy_log.h"
+#include "input_forward.h"
+
 using Microsoft::WRL::ComPtr;
 
 // -------------------- Forwarded export pointers --------------------
@@ -56,13 +59,18 @@ using PFN_CreateDXGIFactory1 = HRESULT(WINAPI*)(REFIID, void**);
 using PFN_CreateDXGIFactory2 = HRESULT(WINAPI*)(UINT, REFIID, void**);
 using PFN_DuplicateOutput    = HRESULT(STDMETHODCALLTYPE*)(IDXGIOutput1*, IUnknown*, IDXGIOutputDuplication**);
 
-static HMODULE g_selfModule = nullptr;
+// Non-static: shared with the input forwarding module through proxy_log.h.
+HMODULE g_selfModule = nullptr;
+// True only for vrdashboard.exe (SteamVR's own desktop view host).
+bool g_isVrdashboard = false;
+
 static HMODULE g_realDxgi = nullptr;
 static PFN_CreateDXGIFactory  g_orig_CreateDXGIFactory  = nullptr;
 static PFN_CreateDXGIFactory1 g_orig_CreateDXGIFactory1 = nullptr;
 static PFN_CreateDXGIFactory2 g_orig_CreateDXGIFactory2 = nullptr;
 
 static bool g_isTargetProcess = false;
+
 static std::once_flag g_initFlag;
 static std::mutex g_hookMutex;
 static PFN_DuplicateOutput g_orig_DuplicateOutput = nullptr;
@@ -79,7 +87,7 @@ static std::string WideToUtf8(const std::wstring& w) {
 }
 
 static std::mutex g_logMutex;
-static void LogMsg(const char* fmt, ...) {
+void ProxyLog(const char* fmt, ...) {
     if (!g_isTargetProcess) return;
     std::lock_guard<std::mutex> lk(g_logMutex);
     wchar_t tempDir[MAX_PATH] = {};
@@ -119,8 +127,10 @@ static void EnsureRealDxgiLoaded() {
         wchar_t procPath[MAX_PATH] = {};
         if (GetModuleFileNameW(nullptr, procPath, MAX_PATH)) {
             std::wstring p(procPath);
-            if (EndsWithCaseInsensitive(p, L"\\vrdashboard.exe") ||
-                EndsWithCaseInsensitive(p, L"\\DesktopPlus.exe")) {
+            if (EndsWithCaseInsensitive(p, L"\\vrdashboard.exe")) {
+                g_isTargetProcess = true;
+                g_isVrdashboard = true;
+            } else if (EndsWithCaseInsensitive(p, L"\\DesktopPlus.exe")) {
                 g_isTargetProcess = true;
             }
         }
@@ -230,7 +240,7 @@ static HdrConfig LoadHdrConfig() {
     DWORD got = GetPrivateProfileStringW(L"HDR", L"icc_path", L"", iccPathBuf, ARRAYSIZE(iccPathBuf), iniPath.c_str());
 
     if (!enableIcc || got == 0 || iccPathBuf[0] == L'\0') {
-        LogMsg("Config loaded: mode=%d contrast=%.2f sat=%.2f hiDesat=%.2f ICC=disabled",
+        ProxyLog("Config loaded: mode=%d contrast=%.2f sat=%.2f hiDesat=%.2f ICC=disabled",
                cfg.toneMapMode, cfg.contrast, cfg.saturation, cfg.highlightDesat);
         return cfg;
     }
@@ -243,7 +253,7 @@ static HdrConfig LoadHdrConfig() {
 
     FILE* f = nullptr;
     if (_wfopen_s(&f, resolvedPath.c_str(), L"rb") != 0 || !f) {
-        LogMsg("Config loaded: mode=%d (ICC file not found: %s, fallback to identity matrix)",
+        ProxyLog("Config loaded: mode=%d (ICC file not found: %s, fallback to identity matrix)",
                cfg.toneMapMode, WideToUtf8(resolvedPath).c_str());
         return cfg;
     }
@@ -252,7 +262,7 @@ static HdrConfig LoadHdrConfig() {
     fseek(f, 0, SEEK_SET);
     if (fsz < 144 || fsz > 1024 * 1024) {
         fclose(f);
-        LogMsg("ICC file size invalid: %ld", fsz);
+        ProxyLog("ICC file size invalid: %ld", fsz);
         return cfg;
     }
     std::vector<uint8_t> raw(static_cast<size_t>(fsz));
@@ -310,7 +320,7 @@ static HdrConfig LoadHdrConfig() {
                 }
             }
             cfg.iccLoaded = true;
-            LogMsg("Loaded ICC MHC2: %s (min=%.2f nits, max=%.2f nits, strength=%.2f)",
+            ProxyLog("Loaded ICC MHC2: %s (min=%.2f nits, max=%.2f nits, strength=%.2f)",
                    WideToUtf8(resolvedPath).c_str(), cfg.minLumNits, cfg.maxLumNits, cfg.iccStrength);
         }
         break;
@@ -577,7 +587,7 @@ public:
         m_cfg = LoadHdrConfig();
         m_lastCheckTick = GetTickCount64();
         InitPipeline();
-        LogMsg("HdrToneMapDuplication created for %ls, sdrWhiteMult=%.3f (%.1f nits), mode=%d, iccLoaded=%d, pipelineReady=%d",
+        ProxyLog("HdrToneMapDuplication created for %ls, sdrWhiteMult=%.3f (%.1f nits), mode=%d, iccLoaded=%d, pipelineReady=%d",
                m_deviceName.c_str(), m_sdrWhiteMult, m_sdrWhiteMult * 80.0f,
                m_cfg.toneMapMode, m_cfg.iccLoaded ? 1 : 0, m_pipelineReady ? 1 : 0);
     }
@@ -643,7 +653,7 @@ public:
         if (!isFp16 && !isPq10) {
             if (!m_loggedFormat) {
                 m_loggedFormat = true;
-                LogMsg("Passthrough non-HDR frame format=%u (%ux%u)", srcDesc.Format, srcDesc.Width, srcDesc.Height);
+                ProxyLog("Passthrough non-HDR frame format=%u (%ux%u)", srcDesc.Format, srcDesc.Width, srcDesc.Height);
             }
             *ppDesktopResource = rawRes.Detach();
             return hr;
@@ -651,7 +661,7 @@ public:
 
         if (!m_loggedFormat) {
             m_loggedFormat = true;
-            LogMsg("Tone-mapping HDR frame format=%u (%ux%u) -> BGRA8_UNORM (mode=%d, ICC=%d)",
+            ProxyLog("Tone-mapping HDR frame format=%u (%ux%u) -> BGRA8_UNORM (mode=%d, ICC=%d)",
                    srcDesc.Format, srcDesc.Width, srcDesc.Height, m_cfg.toneMapMode, m_cfg.iccLoaded ? 1 : 0);
         }
 
@@ -661,13 +671,13 @@ public:
             float mult = QuerySdrWhiteMultiplier(m_deviceName.c_str());
             if (mult != m_sdrWhiteMult) {
                 m_sdrWhiteMult = mult;
-                LogMsg("SDR white level updated: %.3f (%.1f nits)", m_sdrWhiteMult, m_sdrWhiteMult * 80.0f);
+                ProxyLog("SDR white level updated: %.3f (%.1f nits)", m_sdrWhiteMult, m_sdrWhiteMult * 80.0f);
             }
             uint64_t wt = 0;
             GetFileWriteTime(m_iniPath, wt);
             if (wt != m_iniLastWrite) {
                 m_iniLastWrite = wt;
-                LogMsg("Detected steamvr_hdr_fix.ini change, hot-reloading...");
+                ProxyLog("Detected steamvr_hdr_fix.ini change, hot-reloading...");
                 m_cfg = LoadHdrConfig();
             }
         }
@@ -713,12 +723,12 @@ private:
     bool InitPipeline() {
         HMODULE hComp = LoadLibraryW(L"d3dcompiler_47.dll");
         if (!hComp) {
-            LogMsg("LoadLibrary d3dcompiler_47.dll failed err=%lu", GetLastError());
+            ProxyLog("LoadLibrary d3dcompiler_47.dll failed err=%lu", GetLastError());
             return false;
         }
         auto fnCompile = reinterpret_cast<pD3DCompile>(GetProcAddress(hComp, "D3DCompile"));
         if (!fnCompile) {
-            LogMsg("GetProcAddress D3DCompile failed");
+            ProxyLog("GetProcAddress D3DCompile failed");
             return false;
         }
 
@@ -726,14 +736,14 @@ private:
         HRESULT hr = fnCompile(kToneMapHlsl, strlen(kToneMapHlsl), "tonemap.hlsl", nullptr, nullptr,
                                "main_vs", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &vsBlob, &errBlob);
         if (FAILED(hr)) {
-            LogMsg("VS compile failed hr=0x%08x: %s", hr, errBlob ? (const char*)errBlob->GetBufferPointer() : "");
+            ProxyLog("VS compile failed hr=0x%08x: %s", hr, errBlob ? (const char*)errBlob->GetBufferPointer() : "");
             return false;
         }
         errBlob.Reset();
         hr = fnCompile(kToneMapHlsl, strlen(kToneMapHlsl), "tonemap.hlsl", nullptr, nullptr,
                        "main_ps", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &psBlob, &errBlob);
         if (FAILED(hr)) {
-            LogMsg("PS compile failed hr=0x%08x: %s", hr, errBlob ? (const char*)errBlob->GetBufferPointer() : "");
+            ProxyLog("PS compile failed hr=0x%08x: %s", hr, errBlob ? (const char*)errBlob->GetBufferPointer() : "");
             return false;
         }
 
@@ -784,12 +794,12 @@ private:
 
         HRESULT hr = m_device->CreateTexture2D(&desc, nullptr, &m_outputTex);
         if (FAILED(hr)) {
-            LogMsg("CreateTexture2D outputTex failed hr=0x%08x", hr);
+            ProxyLog("CreateTexture2D outputTex failed hr=0x%08x", hr);
             return false;
         }
         hr = m_device->CreateRenderTargetView(m_outputTex.Get(), nullptr, &m_outputRtv);
         if (FAILED(hr)) {
-            LogMsg("CreateRenderTargetView failed hr=0x%08x", hr);
+            ProxyLog("CreateRenderTargetView failed hr=0x%08x", hr);
             return false;
         }
         m_width = w;
@@ -946,7 +956,7 @@ static HRESULT STDMETHODCALLTYPE Hooked_DuplicateOutput(
             devName = desc1.DeviceName;
             isHdr = (desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
                      desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
-            LogMsg("DuplicateOutput intercepted on %ls: ColorSpace=%u Bits=%u isHdr=%d",
+            ProxyLog("DuplicateOutput intercepted on %ls: ColorSpace=%u Bits=%u isHdr=%d",
                    devName.c_str(), desc1.ColorSpace, desc1.BitsPerColor, isHdr ? 1 : 0);
         }
     }
@@ -978,11 +988,11 @@ static HRESULT STDMETHODCALLTYPE Hooked_DuplicateOutput(
         }
 
         if (SUCCEEDED(hr) && realDup) {
-            LogMsg("DuplicateOutput1(FP16/10bit) succeeded on %ls!", devName.c_str());
+            ProxyLog("DuplicateOutput1(FP16/10bit) succeeded on %ls!", devName.c_str());
             *ppOutputDuplication = new HdrToneMapDuplication(realDup.Get(), d3d11Dev.Get(), devName.c_str());
             return S_OK;
         }
-        LogMsg("DuplicateOutput1 failed hr=0x%08x, fallback to original DuplicateOutput", hr);
+        ProxyLog("DuplicateOutput1 failed hr=0x%08x, fallback to original DuplicateOutput", hr);
     }
 
     return g_orig_DuplicateOutput(self, pDevice, ppOutputDuplication);
@@ -1015,7 +1025,7 @@ static void EnsureDuplicateOutputHookInstalled(IUnknown* factoryUnk) {
                     DWORD dummy = 0;
                     VirtualProtect(&vtbl[kDuplicateOutputSlot], sizeof(void*), oldProt, &dummy);
                     g_vtableHooked = true;
-                    LogMsg("Hooked IDXGIOutput1::DuplicateOutput vtable slot %zu (orig=%p)", kDuplicateOutputSlot, g_orig_DuplicateOutput);
+                    ProxyLog("Hooked IDXGIOutput1::DuplicateOutput vtable slot %zu (orig=%p)", kDuplicateOutputSlot, g_orig_DuplicateOutput);
                     return;
                 }
             }
@@ -1024,6 +1034,14 @@ static void EnsureDuplicateOutputHookInstalled(IUnknown* factoryUnk) {
 }
 
 // -------------------- Exported CreateDXGIFactory* wrappers --------------------
+// The factory entry points are the earliest point at which we are guaranteed to
+// run outside the loader lock, which is where the input forwarder has to be
+// initialised (it registers a DLL notification and starts a thread).
+static void InitializeModulesAfterFactoryCall() {
+    if (!g_isTargetProcess) return;
+    InputForwardInitialize();
+}
+
 extern "C" HRESULT WINAPI proxy_CreateDXGIFactory(REFIID riid, void** ppFactory) {
     EnsureRealDxgiLoaded();
     if (!g_orig_CreateDXGIFactory) return E_FAIL;
@@ -1031,6 +1049,7 @@ extern "C" HRESULT WINAPI proxy_CreateDXGIFactory(REFIID riid, void** ppFactory)
     if (SUCCEEDED(hr) && ppFactory && *ppFactory && g_isTargetProcess) {
         EnsureDuplicateOutputHookInstalled(reinterpret_cast<IUnknown*>(*ppFactory));
     }
+    InitializeModulesAfterFactoryCall();
     return hr;
 }
 
@@ -1041,6 +1060,7 @@ extern "C" HRESULT WINAPI proxy_CreateDXGIFactory1(REFIID riid, void** ppFactory
     if (SUCCEEDED(hr) && ppFactory && *ppFactory && g_isTargetProcess) {
         EnsureDuplicateOutputHookInstalled(reinterpret_cast<IUnknown*>(*ppFactory));
     }
+    InitializeModulesAfterFactoryCall();
     return hr;
 }
 
@@ -1051,6 +1071,7 @@ extern "C" HRESULT WINAPI proxy_CreateDXGIFactory2(UINT Flags, REFIID riid, void
     if (SUCCEEDED(hr) && ppFactory && *ppFactory && g_isTargetProcess) {
         EnsureDuplicateOutputHookInstalled(reinterpret_cast<IUnknown*>(*ppFactory));
     }
+    InitializeModulesAfterFactoryCall();
     return hr;
 }
 

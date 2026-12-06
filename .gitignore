@@ -5,3 +5,8 @@
 *.pdb
 .DS_Store
 Thumbs.db
+
+# 构建/发布产物与本地顾问会话缓存
+dist/
+.aistudio-tmp/
+
