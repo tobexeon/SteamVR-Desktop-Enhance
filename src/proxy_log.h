@@ -8,7 +8,7 @@
 #include <windows.h>
 
 // Non-static on purpose: input_forward.cpp needs the module handle to locate
-// steamvr_hdr_fix.ini next to the DLL.
+// steamvr_desktop_enhance.ini next to the DLL.
 extern HMODULE g_selfModule;
 
 // True only inside vrdashboard.exe (SteamVR desktop view host). DesktopPlus.exe
@@ -16,7 +16,7 @@ extern HMODULE g_selfModule;
 // deliberately limited to the process SteamVR itself ships.
 extern bool g_isVrdashboard;
 
-// Appends one line to %TEMP%\steamvr_hdr_fix.log. No-op outside target processes.
+// Appends one line to %TEMP%\steamvr_desktop_enhance.log. No-op outside target processes.
 // Never call this from a loader-lock callback (DLL notifications): it opens a
 // file and takes a mutex.
 void ProxyLog(const char* fmt, ...);

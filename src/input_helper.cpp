@@ -1,6 +1,6 @@
 // SteamVR Desktop View - elevated input helper.
 //
-// A tiny resident process that is started by the "SteamVRHdrFixInputHelper"
+// A tiny resident process that is started by the "SteamVRDesktopEnhanceInput"
 // scheduled task (current user, RunLevel=Highest, interactive session). It owns
 // a session-scoped named pipe; dxgi.dll inside vrdashboard.exe hands it the
 // INPUT batches that are aimed at high-integrity windows, and the helper performs
@@ -9,7 +9,7 @@
 //
 // Security posture (this process is a medium -> high integrity bridge, so it is
 // deliberately paranoid):
-//   * lives in %ProgramFiles%\SteamVR-HDR-Fix (writable by administrators only),
+//   * lives in %ProgramFiles%\SteamVR Desktop Enhance (writable by administrators only),
 //   * pipe DACL grants access to the current user SID only, one instance, remote
 //     clients rejected,
 //   * every connection is checked for: same user SID, same session, image path
@@ -72,7 +72,7 @@ void HelperLog(const char* fmt, ...) {
 void InitLog() {
     wchar_t tempDir[MAX_PATH] = {};
     if (!GetTempPathW(MAX_PATH, tempDir)) return;
-    g_logPath = std::wstring(tempDir) + L"vrdashboard_input_helper.log";
+    g_logPath = std::wstring(tempDir) + L"steamvr_desktop_enhance_helper.log";
 
     // Keep the log bounded: a fresh session is allowed to start from scratch once
     // the previous one grew past 512 KiB.
@@ -523,7 +523,7 @@ HANDLE CreateServerPipe() {
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     InitLog();
 
-    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\SteamVRHdrFix_Helper_Mutex");
+    HANDLE mutex = CreateMutexW(nullptr, FALSE, L"Local\\SteamVRDesktopEnhance_Helper_Mutex");
     if (mutex && GetLastError() == ERROR_ALREADY_EXISTS) {
         HelperLog("Another helper instance is already running, exiting");
         return 0;

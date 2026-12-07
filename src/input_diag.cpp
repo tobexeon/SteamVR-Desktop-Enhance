@@ -1,4 +1,4 @@
-// SteamVR Desktop HDR Fix - read-only installation & elevated-input diagnostic tool.
+// SteamVR Desktop Enhance - read-only installation & elevated-input diagnostic tool.
 //
 // Performs non-destructive checks across the proxy DLL, INI config, HKLM
 // whitelist, %ProgramFiles% helper binary, running process list, Scheduled Task
@@ -393,7 +393,7 @@ std::vector<HelperProcessInfo> FindRunningHelpers() {
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            if (_wcsicmp(pe.szExeFile, L"vrdashboard_input_helper.exe") != 0) continue;
+            if (_wcsicmp(pe.szExeFile, L"sde_input_helper.exe") != 0) continue;
             HelperProcessInfo info;
             info.pid = pe.th32ProcessID;
             ProcessIdToSessionId(pe.th32ProcessID, &info.sessionId);
@@ -469,7 +469,7 @@ TaskQueryResult QueryScheduledTaskXml() {
     si.hStdError = writePipe;
     si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
 
-    wchar_t cmdLine[] = L"schtasks.exe /query /tn \"SteamVRHdrFixInputHelper\" /xml ONE";
+    wchar_t cmdLine[] = L"schtasks.exe /query /tn \"SteamVRDesktopEnhanceInput\" /xml ONE";
     PROCESS_INFORMATION pi{};
     BOOL launched = CreateProcessW(exe.c_str(), cmdLine, nullptr, nullptr, TRUE,
                                    CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
@@ -538,8 +538,8 @@ LogSummary InspectLogs(std::wstring& outProxyLogPath, std::wstring& outHelperLog
     wchar_t tempDir[MAX_PATH] = {};
     if (!GetTempPathW(MAX_PATH, tempDir)) return s;
 
-    outProxyLogPath = std::wstring(tempDir) + L"steamvr_hdr_fix.log";
-    outHelperLogPath = std::wstring(tempDir) + L"vrdashboard_input_helper.log";
+    outProxyLogPath = std::wstring(tempDir) + L"steamvr_desktop_enhance.log";
+    outHelperLogPath = std::wstring(tempDir) + L"steamvr_desktop_enhance_helper.log";
 
     std::string raw;
     if (ReadFileTailBytes(outProxyLogPath, 64 * 1024, raw)) {
@@ -617,7 +617,7 @@ bool ParseArgs(int argc, wchar_t** argv, DiagOptions& opts) {
 }
 
 void PrintUsage() {
-    PrintLineW(L"Usage: steamvr_hdr_fix_diag.exe [--steamvr <path>] [--verbose] [--help]");
+    PrintLineW(L"Usage: sde_diag.exe [--steamvr <path>] [--verbose] [--help]");
     PrintLineW(L"  --steamvr <path>  Override SteamVR directory (root or bin\\win64)");
     PrintLineW(L"  --verbose         Print full resolved paths, timestamps, and log details");
     PrintLineW(L"Exit codes: 0 = READY, 1 = FAIL detected, 2 = WARN only");
@@ -651,7 +651,7 @@ int wmain(int argc, wchar_t** argv) {
     } else {
         PrintCheck(CheckStatus::Fail, L"SteamVR",
                    L"Unable to locate SteamVR\\bin\\win64\\vrdashboard.exe",
-                   L"Re-run with: steamvr_hdr_fix_diag.exe --steamvr \"D:\\SteamLibrary\\steamapps\\common\\SteamVR\"");
+                   L"Re-run with: sde_diag.exe --steamvr \"D:\\SteamLibrary\\steamapps\\common\\SteamVR\"");
     }
 
     // 2. Proxy DLL
@@ -688,10 +688,10 @@ int wmain(int argc, wchar_t** argv) {
     if (!steamvrFound) {
         PrintCheck(CheckStatus::Warn, L"INI Config", L"Skipped (SteamVR directory unknown)");
     } else {
-        std::wstring iniPath = binDir + L"\\steamvr_hdr_fix.ini";
+        std::wstring iniPath = binDir + L"\\steamvr_desktop_enhance.ini";
         if (!FileExists(iniPath)) {
-            PrintCheck(CheckStatus::Warn, L"INI Config", L"steamvr_hdr_fix.ini missing (using built-in defaults)",
-                       L"Run the installer to generate steamvr_hdr_fix.ini.");
+            PrintCheck(CheckStatus::Warn, L"INI Config", L"steamvr_desktop_enhance.ini missing (using built-in defaults)",
+                       L"Run the installer to generate steamvr_desktop_enhance.ini.");
         } else {
             int enabledVal = GetPrivateProfileIntW(L"Input", L"enable_admin_input", 0, iniPath.c_str());
             int hdrMode = GetPrivateProfileIntW(L"HDR", L"tone_map_mode", 0, iniPath.c_str());
@@ -715,7 +715,7 @@ int wmain(int argc, wchar_t** argv) {
     if (!ReadRegString(HKEY_LOCAL_MACHINE, ShrvInput::kRegKeyPath, ShrvInput::kRegAllowedClient, allowedClient)) {
         PrintCheck(adminInputEnabled ? CheckStatus::Fail : CheckStatus::Warn,
                    L"HKLM Whitelist",
-                   L"HKLM\\SOFTWARE\\SteamVRHdrFix\\AllowedClientPath not set",
+                   L"HKLM\\SOFTWARE\\SteamVRDesktopEnhance\\AllowedClientPath not set",
                    adminInputEnabled ? L"Re-run the installer and enable admin-window input." : L"");
     } else if (!FileExists(allowedClient)) {
         PrintCheck(CheckStatus::Fail, L"HKLM Whitelist",
@@ -732,8 +732,8 @@ int wmain(int argc, wchar_t** argv) {
     }
 
     // 5. Helper binary & running process
-    std::wstring helperDir = GetProgramFilesDir() + L"\\SteamVR-HDR-Fix";
-    std::wstring helperExe = helperDir + L"\\vrdashboard_input_helper.exe";
+    std::wstring helperDir = GetProgramFilesDir() + L"\\SteamVR Desktop Enhance";
+    std::wstring helperExe = helperDir + L"\\sde_input_helper.exe";
     const bool helperFileExists = FileExists(helperExe);
     std::vector<HelperProcessInfo> runningHelpers = FindRunningHelpers();
 
@@ -758,13 +758,13 @@ int wmain(int argc, wchar_t** argv) {
     if (!helperFileExists) {
         PrintCheck(adminInputEnabled ? CheckStatus::Fail : CheckStatus::Warn,
                    L"Helper Binary",
-                   L"Not installed at %ProgramFiles%\\SteamVR-HDR-Fix",
+                   L"Not installed at %ProgramFiles%\\SteamVR Desktop Enhance",
                    adminInputEnabled ? L"Re-run the installer and enable admin-window input." : L"");
     } else if (!helperRunningInSession) {
         PrintCheck(adminInputEnabled ? CheckStatus::Fail : CheckStatus::Warn,
                    L"Helper Process",
                    L"Binary present, but not running in current session",
-                   adminInputEnabled ? L"Sign out/in, start task 'SteamVRHdrFixInputHelper', or re-run installer." : L"");
+                   adminInputEnabled ? L"Sign out/in, start task 'SteamVRDesktopEnhanceInput', or re-run installer." : L"");
     } else {
         PrintCheck(CheckStatus::Ok, L"Helper Process", helperProcDetail);
     }
@@ -774,12 +774,12 @@ int wmain(int argc, wchar_t** argv) {
     if (!task.querySucceeded || task.exitCode != 0 || !task.exists) {
         PrintCheck(adminInputEnabled ? CheckStatus::Fail : CheckStatus::Warn,
                    L"Scheduled Task",
-                   L"Task 'SteamVRHdrFixInputHelper' not registered",
+                   L"Task 'SteamVRDesktopEnhanceInput' not registered",
                    adminInputEnabled ? L"Re-run the installer and enable admin-window input." : L"");
     } else if (!task.enabled) {
         PrintCheck(CheckStatus::Fail, L"Scheduled Task",
                    L"Task exists but is disabled (<Enabled>false</Enabled>)",
-                   L"Enable 'SteamVRHdrFixInputHelper' in Task Scheduler or re-run installer.");
+                   L"Enable 'SteamVRDesktopEnhanceInput' in Task Scheduler or re-run installer.");
     } else if (!task.highest) {
         PrintCheck(CheckStatus::Fail, L"Scheduled Task",
                    L"Task is NOT set to Highest privileges (<RunLevel>!=HighestAvailable)",
@@ -847,23 +847,23 @@ int wmain(int argc, wchar_t** argv) {
         exitCode = 2;
     } else if (!task.querySucceeded || task.exitCode != 0 || !task.exists || !task.enabled) {
         verdict = L"TASK_MISSING_OR_DISABLED";
-        nextStep = L"Re-run the installer and choose 'y' to register and enable SteamVRHdrFixInputHelper.";
+        nextStep = L"Re-run the installer and choose 'y' to register and enable SteamVRDesktopEnhanceInput.";
         exitCode = 1;
     } else if (!task.highest) {
         verdict = L"TASK_NOT_HIGHEST";
-        nextStep = L"Re-run the installer so SteamVRHdrFixInputHelper runs with Highest privileges.";
+        nextStep = L"Re-run the installer so SteamVRDesktopEnhanceInput runs with Highest privileges.";
         exitCode = 1;
     } else if (!whitelistOk || !helperFileExists) {
         verdict = L"HELPER_MISCONFIGURED";
-        nextStep = L"Re-run the installer to repair %ProgramFiles%\\SteamVR-HDR-Fix and HKLM AllowedClientPath.";
+        nextStep = L"Re-run the installer to repair %ProgramFiles%\\SteamVR Desktop Enhance and HKLM AllowedClientPath.";
         exitCode = 1;
     } else if (!helperRunningInSession) {
         verdict = L"HELPER_NOT_RUNNING";
-        nextStep = L"Sign out and sign back in, or re-run the installer to start vrdashboard_input_helper.exe.";
+        nextStep = L"Sign out and sign back in, or re-run the installer to start sde_input_helper.exe.";
         exitCode = 1;
     } else if (logs.clientRejected) {
         verdict = L"CLIENT_REJECTED";
-        nextStep = L"Inspect %TEMP%\\vrdashboard_input_helper.log and re-run installer to align AllowedClientPath.";
+        nextStep = L"Inspect %TEMP%\\steamvr_desktop_enhance_helper.log and re-run installer to align AllowedClientPath.";
         exitCode = 1;
     } else if (!logs.iatPatched || !logs.pipeConnected || !logs.firstBatchInjected) {
         verdict = L"NEVER_INJECTED";

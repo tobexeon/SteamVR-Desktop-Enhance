@@ -2,6 +2,39 @@
 
 本项目的变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循语义化版本。
 
+## [2.0.0] - 2026-12-07
+
+本版把项目从「一堆 PowerShell 脚本 + 手工复制 DLL」改造为标准 Windows 桌面程序，并更名为
+**SteamVR Desktop Enhance**（原 SteamVR Desktop HDR Fix）。
+
+### 新增
+- **标准安装/卸载程序**（Inno Setup）：写入「应用和功能」、自动定位 SteamVR、按功能勾选安装，
+  卸载时精确还原（含第三方 `dxgi.dll` 的 `.orig.bak` 备份还原）。
+- **可选「SteamVR 运行期间临时抑制 UAC 提权提示」**：新增 `sde_service.exe` 后台服务
+  （`SteamVRDesktopEnhance`，LocalSystem，延迟自动启动）。检测到 SteamVR 启动时把
+  `ConsentPromptBehaviorAdmin` 压到 `0`，SteamVR 退出后**还原为进入前的原值**（原值连同
+  「是否存在该值」一起持久化在 `HKLM\SOFTWARE\SteamVRDesktopEnhance`，服务崩溃后重启也会补还原）。
+  只改这一项，绝不触碰 `EnableLUA`（不需要重启，也不会关闭 UAC 本身）。
+- 服务附带 `selftest`（申请→核对→还原）与 `once`（一次性诊断）两个子命令。
+
+### 改进
+- 全部组件统一改名：安装目录 `%ProgramFiles%\SteamVR Desktop Enhance`，服务
+  `SteamVRDesktopEnhance`，计划任务 `SteamVRDesktopEnhanceInput`，配置
+  `steamvr_desktop_enhance.ini`，日志 `steamvr_desktop_enhance.log`。
+- 安装程序自带从 1.x 的迁移：清理旧计划任务 `SteamVRHdrFixInputHelper`、
+  `%ProgramFiles%\SteamVR-HDR-Fix\` 与 `HKLM\SOFTWARE\SteamVRHdrFix`。
+
+### 修复
+- **安装程序弹出「无法自动关闭所有应用程序」并卡住**：Inno 默认会自己扫描被占用的文件，
+  但它关不掉我们的服务、输入辅助进程和正在运行的 SteamVR，只能弹「重试 / 忽略 / 取消」。
+  现在关闭该检测（`CloseApplications=no`），改由 `PrepareToInstall` 在拷贝前精确停服务、
+  结束辅助进程；若 `dxgi.dll` 仍被 SteamVR 主进程锁定，会询问是否自动关闭 SteamVR
+  （静默安装则直接关闭），彻底不再出现该对话框。卸载路径同样处理。
+- **升级时服务二进制被锁、覆盖静默失败**：`[Run]` 之前先 `sc stop` 并结束残留进程，
+  保证新版本真正落盘（此前升级后仍在跑旧服务）。
+- PowerShell 脚本统一带 UTF-8 BOM：PowerShell 5.1 读取无 BOM 的 UTF-8 脚本会按 ANSI
+  解码，中文字符串被撕碎后报「字符串缺少终止符」，导致计划任务注册静默失败。
+
 ## [1.1.2] - 2026-12-07
 
 ### 修复

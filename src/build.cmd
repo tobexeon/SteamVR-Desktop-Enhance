@@ -56,7 +56,7 @@ cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W3 /guard:cf /LD ^
 if errorlevel 1 exit /b 1
 
 rem ---------------------------------------------------------------------------
-rem 2) vrdashboard_input_helper.exe - high integrity input helper
+rem 2) sde_input_helper.exe - high integrity input helper
 rem    (no /MT runtime dependency, no console window, DPI unaware manifest)
 rem ---------------------------------------------------------------------------
 rc /nologo /fo input_helper.res input_helper.rc
@@ -64,19 +64,28 @@ if errorlevel 1 exit /b 1
 
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W3 /guard:cf ^
    input_helper.cpp input_helper.res ^
-   /Fe:..\files\vrdashboard_input_helper.exe ^
+   /Fe:..\files\sde_input_helper.exe ^
    /link /SUBSYSTEM:WINDOWS /OPT:REF /OPT:ICF /Brepro user32.lib advapi32.lib wintrust.lib crypt32.lib
 if errorlevel 1 exit /b 1
 
 rem ---------------------------------------------------------------------------
-rem 3) steamvr_hdr_fix_diag.exe - read-only console diagnostic tool
+rem 3) sde_diag.exe - read-only console diagnostic tool
 rem ---------------------------------------------------------------------------
 cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W3 /guard:cf ^
    input_diag.cpp ^
-   /Fe:..\files\steamvr_hdr_fix_diag.exe ^
+   /Fe:..\files\sde_diag.exe ^
    /link /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF /Brepro advapi32.lib
 if errorlevel 1 exit /b 1
 
-del /q proxy_asm.obj dxgi_proxy.obj input_forward.obj input_helper.obj input_helper.res input_diag.obj 2>nul
+rem ---------------------------------------------------------------------------
+rem 4) sde_service.exe - UAC guard service (LocalSystem, no IPC, registry only)
+rem ---------------------------------------------------------------------------
+cl /nologo /utf-8 /std:c++17 /O2 /MT /EHsc /W3 /guard:cf ^
+   sde_service.cpp ^
+   /Fe:..\files\sde_service.exe ^
+   /link /SUBSYSTEM:CONSOLE /OPT:REF /OPT:ICF /Brepro advapi32.lib
+if errorlevel 1 exit /b 1
+
+del /q proxy_asm.obj dxgi_proxy.obj input_forward.obj input_helper.obj input_helper.res input_diag.obj sde_service.obj 2>nul
 del /q ..\files\dxgi.lib ..\files\dxgi.exp 2>nul
 echo BUILD_OK

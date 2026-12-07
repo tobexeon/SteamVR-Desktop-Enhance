@@ -1,7 +1,7 @@
-// SteamVR Desktop HDR Fix - elevated input forwarding wire protocol.
+// SteamVR Desktop Enhance - elevated input forwarding wire protocol.
 // Shared by both sides:
 //   * dxgi.dll                (client, injected into vrdashboard.exe, medium IL)
-//   * vrdashboard_input_helper.exe (server, started by a scheduled task, high IL)
+//   * sde_input_helper.exe (server, started by a scheduled task, high IL)
 //
 // Every message is a MsgHeader followed by a payload. All structures are POD,
 // 8-byte packed so that an INPUT array can be memcpy'd straight out of the pipe.
@@ -28,8 +28,8 @@ constexpr uint32_t kMaxInputsPerPacket = 64;
 
 constexpr uint32_t kPipeBufferSize = 8192;
 
-// \\.\pipe\SteamVRHdrFix_Input_v1_s<sessionId>
-constexpr wchar_t kPipeNamePrefix[] = L"\\\\.\\pipe\\SteamVRHdrFix_Input_v1_s";
+// \\.\pipe\SteamVRDesktopEnhance_Input_v1_s<sessionId>
+constexpr wchar_t kPipeNamePrefix[] = L"\\\\.\\pipe\\SteamVRDesktopEnhance_Input_v1_s";
 
 enum class MsgType : uint16_t {
     HandshakeReq  = 1,
@@ -75,7 +75,7 @@ inline void BuildPipeName(wchar_t* buf, size_t cch, DWORD sessionId) {
 
 // Registry key (HKLM, therefore read-only for standard users) holding the only
 // client image path the helper is willing to serve.
-constexpr wchar_t kRegKeyPath[]      = L"SOFTWARE\\SteamVRHdrFix";
+constexpr wchar_t kRegKeyPath[]      = L"SOFTWARE\\SteamVRDesktopEnhance";
 constexpr wchar_t kRegAllowedClient[] = L"AllowedClientPath";
 
 }  // namespace ShrvInput

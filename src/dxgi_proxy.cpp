@@ -6,7 +6,7 @@
 //   when the captured monitor is in Windows HDR mode, reads Windows SDR White Level in real time,
 //   applies luminance-preserving wide-gamut compression + ITU-R BT.2390 EETF tone mapping +
 //   optional Windows HDR Calibration ICC (MHC2) + 8-bit static triangular dithering.
-// - Supports live hot-reload of steamvr_hdr_fix.ini (~1.5s) without restarting SteamVR.
+// - Supports live hot-reload of steamvr_desktop_enhance.ini (~1.5s) without restarting SteamVR.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -93,7 +93,7 @@ void ProxyLog(const char* fmt, ...) {
     std::lock_guard<std::mutex> lk(g_logMutex);
     wchar_t tempDir[MAX_PATH] = {};
     if (!GetTempPathW(MAX_PATH, tempDir)) return;
-    std::wstring path = std::wstring(tempDir) + L"steamvr_hdr_fix.log";
+    std::wstring path = std::wstring(tempDir) + L"steamvr_desktop_enhance.log";
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"a") != 0 || !f) return;
 
@@ -234,7 +234,7 @@ static bool GetFileWriteTime(const std::wstring& path, uint64_t& outTime) {
 static HdrConfig LoadHdrConfig() {
     HdrConfig cfg;
     std::wstring selfDir = GetSelfDirectory();
-    std::wstring iniPath = selfDir + L"\\steamvr_hdr_fix.ini";
+    std::wstring iniPath = selfDir + L"\\steamvr_desktop_enhance.ini";
 
     cfg.toneMapMode    = std::clamp(static_cast<int>(GetPrivateProfileIntW(L"HDR", L"tone_map_mode", 0, iniPath.c_str())), 0, 2);
     cfg.contrast       = ReadIniFloat(iniPath, L"contrast", 1.0f, 0.8f, 1.3f);
@@ -589,7 +589,7 @@ public:
         : m_refCount(1), m_realDup(realDup), m_device(device), m_deviceName(deviceName ? deviceName : L"") {
         m_device->GetImmediateContext(&m_context);
         m_sdrWhiteMult = QuerySdrWhiteMultiplier(m_deviceName.c_str());
-        m_iniPath = GetSelfDirectory() + L"\\steamvr_hdr_fix.ini";
+        m_iniPath = GetSelfDirectory() + L"\\steamvr_desktop_enhance.ini";
         GetFileWriteTime(m_iniPath, m_iniLastWrite);
         m_cfg = LoadHdrConfig();
         m_lastCheckTick = GetTickCount64();
@@ -684,7 +684,7 @@ public:
             GetFileWriteTime(m_iniPath, wt);
             if (wt != m_iniLastWrite) {
                 m_iniLastWrite = wt;
-                ProxyLog("Detected steamvr_hdr_fix.ini change, hot-reloading...");
+                ProxyLog("Detected steamvr_desktop_enhance.ini change, hot-reloading...");
                 m_cfg = LoadHdrConfig();
             }
         }

@@ -9,7 +9,7 @@
 //
 // This module patches the USER32!SendInput IAT slot of vrdesktop.dll only and,
 // when (and only when) the event is destined for a high-integrity window,
-// forwards it over a named pipe to vrdashboard_input_helper.exe, which runs at
+// forwards it over a named pipe to sde_input_helper.exe, which runs at
 // high integrity in the same interactive session and performs the real
 // SendInput call.
 //
@@ -47,7 +47,7 @@ PFN_SendInput g_origSendInput = nullptr;
 PFN_SendInput g_user32SendInput = nullptr;
 
 std::atomic<bool> g_initialized{false};
-std::atomic<bool> g_enabled{false};         // steamvr_hdr_fix.ini [Input] enable_admin_input
+std::atomic<bool> g_enabled{false};         // steamvr_desktop_enhance.ini [Input] enable_admin_input
 std::atomic<bool> g_helperReady{false};     // pipe connected + handshake accepted
 // Number of loaded modules whose USER32!SendInput import slot points at our hook.
 // SteamVR ships two interchangeable desktop-view modules and which one is loaded
@@ -595,7 +595,7 @@ bool VerifyPipeServer(HANDLE pipe) {
     if (ok && QueryFullProcessImageNameW(proc, 0, path, &size)) {
         const wchar_t* slash = wcsrchr(path, L'\\');
         const wchar_t* fileName = slash ? slash + 1 : path;
-        ok = _wcsicmp(fileName, L"vrdashboard_input_helper.exe") == 0;
+        ok = _wcsicmp(fileName, L"sde_input_helper.exe") == 0;
 
 #ifndef SHRV_TEST_FORCE_FORWARD
         if (ok) {
@@ -658,7 +658,7 @@ void TryStartHelperTask() {
     if (!GetSystemDirectoryW(systemDir, MAX_PATH)) return;
     std::wstring exe = std::wstring(systemDir) + L"\\schtasks.exe";
 
-    wchar_t cmdLine[] = L"schtasks.exe /run /tn \"SteamVRHdrFixInputHelper\"";
+    wchar_t cmdLine[] = L"schtasks.exe /run /tn \"SteamVRDesktopEnhanceInput\"";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
@@ -778,7 +778,7 @@ std::wstring ConfigPath() {
     std::wstring s(path);
     const size_t pos = s.find_last_of(L"\\/");
     if (pos == std::wstring::npos) return L"";
-    return s.substr(0, pos) + L"\\steamvr_hdr_fix.ini";
+    return s.substr(0, pos) + L"\\steamvr_desktop_enhance.ini";
 }
 
 void ReloadConfig(bool logChange) {
