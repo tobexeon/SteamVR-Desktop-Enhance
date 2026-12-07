@@ -22,6 +22,8 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <string>
 
@@ -70,6 +72,17 @@ constexpr uint32_t kLogTaskView     = 1u << 4;
 constexpr uint32_t kLogWinBatch     = 1u << 5;
 std::atomic<uint32_t> g_firstCallInputs{0};
 std::atomic<bool> g_firstCallSeen{false};
+
+// Bounded sample of the keyboard batches the desktop view injects. SteamVR's
+// Task View fallback is not documented, so when the shape of its synthetic
+// keystroke differs from what the suppression expects, these samples are the
+// only way to see it. Written from the hook, printed by the sender thread.
+constexpr uint32_t kMaxKbdSamples = 16;
+char g_kbdSamples[kMaxKbdSamples][160];
+std::atomic<uint32_t> g_kbdSampleCount{0};
+std::atomic<bool> g_kbdSamplePending{false};
+SRWLOCK g_kbdSampleLock = SRWLOCK_INIT;
+uint32_t g_kbdSamplePrinted = 0;  // sender thread only
 // Set when vrdesktop.dll is unloaded (desktop view closed) so that anything the
 // helper still holds down is released even though the pipe stays connected.
 std::atomic<bool> g_releaseAllRequested{false};
@@ -817,6 +830,15 @@ void FlushPendingLogs() {
     if (flags & kLogWinBatch) {
         ProxyLog("Passed through a Windows-key batch that was not a complete Win+Tab");
     }
+    if (g_kbdSamplePending.exchange(false, std::memory_order_relaxed)) {
+        AcquireSRWLockShared(&g_kbdSampleLock);
+        const uint32_t sampled = g_kbdSampleCount.load(std::memory_order_acquire);
+        for (uint32_t i = g_kbdSamplePrinted; i < sampled; ++i) {
+            ProxyLog("observed %s", g_kbdSamples[i]);
+        }
+        if (sampled > g_kbdSamplePrinted) g_kbdSamplePrinted = sampled;
+        ReleaseSRWLockShared(&g_kbdSampleLock);
+    }
 }
 
 DWORD WINAPI SenderThread(LPVOID) {
@@ -966,6 +988,21 @@ DWORD WINAPI SenderThread(LPVOID) {
 // is pointless once the input bridge makes the window usable, so the combination
 // is swallowed here. Physical key presses never travel through SendInput, which
 // means the user's own Win+Tab is unaffected.
+//
+// The desktop view may describe keys either by virtual-key code or by scan code
+// (KEYEVENTF_SCANCODE, in which case wVk is zero), so both forms are normalised.
+WORD NormaliseKey(const KEYBDINPUT& ki) {
+    if (ki.wVk != 0) return ki.wVk;
+    if ((ki.dwFlags & KEYEVENTF_SCANCODE) == 0) return 0;
+
+    switch (ki.wScan) {
+        case 0x5B: return VK_LWIN;
+        case 0x5C: return VK_RWIN;
+        case 0x0F: return VK_TAB;
+        default:   return 0;
+    }
+}
+
 bool IsSyntheticTaskView(const INPUT* in, UINT count) {
     bool winDown = false;
     bool tabDown = false;
@@ -975,7 +1012,7 @@ bool IsSyntheticTaskView(const INPUT* in, UINT count) {
         if (e.type != INPUT_KEYBOARD) continue;
         if (e.ki.dwFlags & KEYEVENTF_KEYUP) continue;
 
-        const WORD vk = e.ki.wVk;
+        const WORD vk = NormaliseKey(e.ki);
         if (vk == VK_LWIN || vk == VK_RWIN) winDown = true;
         else if (vk == VK_TAB) tabDown = true;
     }
@@ -989,9 +1026,48 @@ bool HasWinKeyDown(const INPUT* in, UINT count) {
         const INPUT& e = in[i];
         if (e.type != INPUT_KEYBOARD) continue;
         if (e.ki.dwFlags & KEYEVENTF_KEYUP) continue;
-        if (e.ki.wVk == VK_LWIN || e.ki.wVk == VK_RWIN) return true;
+        const WORD vk = NormaliseKey(e.ki);
+        if (vk == VK_LWIN || vk == VK_RWIN) return true;
     }
     return false;
+}
+
+// Records the first few interesting keyboard batches (scan-code only, or one that
+// carries a Windows/Tab key) so the exact shape SteamVR uses can be read back from
+// the log. Bounded and filtered, so ordinary typing never fills the buffer.
+void SampleKeyBatch(const INPUT* in, UINT count) {
+    if (g_kbdSampleCount.load(std::memory_order_relaxed) >= kMaxKbdSamples) return;
+
+    bool interesting = false;
+    for (UINT i = 0; i < count && !interesting; ++i) {
+        const INPUT& e = in[i];
+        if (e.type != INPUT_KEYBOARD) continue;
+        const WORD vk = e.ki.wVk;
+        interesting = (vk == 0) || (vk == VK_LWIN) || (vk == VK_RWIN) || (vk == VK_TAB);
+    }
+    if (!interesting) return;
+
+    char buf[160] = {};
+    int off = snprintf(buf, sizeof(buf), "batch n=%u", count);
+    for (UINT i = 0; i < count && i < 6 && off > 0 &&
+                    off < static_cast<int>(sizeof(buf)) - 40; ++i) {
+        const INPUT& e = in[i];
+        if (e.type == INPUT_KEYBOARD) {
+            off += snprintf(buf + off, sizeof(buf) - off, " | vk=%02X sc=%02X f=%04X",
+                            e.ki.wVk, e.ki.wScan, e.ki.dwFlags);
+        } else if (e.type == INPUT_MOUSE) {
+            off += snprintf(buf + off, sizeof(buf) - off, " | mouse f=%04X", e.mi.dwFlags);
+        }
+    }
+
+    AcquireSRWLockExclusive(&g_kbdSampleLock);
+    const uint32_t n = g_kbdSampleCount.load(std::memory_order_relaxed);
+    if (n < kMaxKbdSamples) {
+        strncpy_s(g_kbdSamples[n], buf, _TRUNCATE);
+        g_kbdSampleCount.store(n + 1, std::memory_order_release);
+        g_kbdSamplePending.store(true, std::memory_order_relaxed);
+    }
+    ReleaseSRWLockExclusive(&g_kbdSampleLock);
 }
 
 UINT WINAPI Hooked_SendInput(UINT cInputs, LPINPUT pInputs, int cbSize) {
@@ -1004,8 +1080,13 @@ UINT WINAPI Hooked_SendInput(UINT cInputs, LPINPUT pInputs, int cbSize) {
         SetEvent(g_wakeEvent);
     }
 
-    if (!pInputs || cInputs == 0 || cbSize != static_cast<int>(sizeof(INPUT)) ||
-        !g_enabled.load(std::memory_order_relaxed) ||
+    if (!pInputs || cInputs == 0 || cbSize != static_cast<int>(sizeof(INPUT))) {
+        return original(cInputs, pInputs, cbSize);
+    }
+
+    SampleKeyBatch(pInputs, cInputs);
+
+    if (!g_enabled.load(std::memory_order_relaxed) ||
         !g_helperReady.load(std::memory_order_relaxed)) {
         return original(cInputs, pInputs, cbSize);
     }
