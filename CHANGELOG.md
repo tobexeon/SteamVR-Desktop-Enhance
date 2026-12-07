@@ -2,6 +2,20 @@
 
 本项目的变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循语义化版本。
 
+## [2.0.1] - 2026-12-07
+
+### 修复
+- **点击管理员窗口会被弹回任务视图**。SteamVR 1.21 起增加了一条兜底逻辑：桌面视图中
+  若有「SteamVR 无法交互的窗口」获得输入焦点，它会主动合成一次 `Win+Tab` 弹出任务视图，
+  把激光鼠标的控制权交还用户（官方更新说明：*Display Task View if a non-interactable
+  window gains input focus in Desktop View*）。该判断基于窗口完整性级别，与本程序的输入
+  转发无关，因此在启用了「桌面视图操作管理员窗口」后依然会触发，等于把用户刚点开的窗口
+  又踢出去。
+  现在当 `enable_admin_input=1` 时，代理会识别并吞掉这一组合（合成 `Win+Tab`），因为窗口
+  此时已经可以正常交互，兜底已无意义。物理键盘的 `Win+Tab` 不经过 `SendInput`，不受影响；
+  其他合成组合键（如「显示桌面」按钮的 `Win+D`）原样放行，并在日志中留一条记录，便于
+  定位不同的触发形式。
+
 ## [2.0.0] - 2026-12-07
 
 本版把项目从「一堆 PowerShell 脚本 + 手工复制 DLL」改造为标准 Windows 桌面程序，并更名为

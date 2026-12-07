@@ -1,12 +1,12 @@
-// Shared product version metadata and startup banner helper for v2.0.0.
+// Shared product version metadata and startup banner helper for v2.0.1.
 #pragma once
 
 namespace ShrvVersion {
 
 constexpr wchar_t kProductName[]     = L"SteamVR Desktop Enhance";
-constexpr wchar_t kProductVersion[]  = L"2.0.0";
+constexpr wchar_t kProductVersion[]  = L"2.0.1";
 constexpr char    kProductNameA[]    = "SteamVR Desktop Enhance";
-constexpr char    kProductVersionA[] = "2.0.0";
+constexpr char    kProductVersionA[] = "2.0.1";
 
 using LogPrintfFn = void (*)(const char* fmt, ...);
 

@@ -66,6 +66,8 @@ constexpr uint32_t kLogPatchOk      = 1u << 0;
 constexpr uint32_t kLogPatchFailed  = 1u << 1;
 constexpr uint32_t kLogUnloaded     = 1u << 2;
 constexpr uint32_t kLogFirstCall    = 1u << 3;
+constexpr uint32_t kLogTaskView     = 1u << 4;
+constexpr uint32_t kLogWinBatch     = 1u << 5;
 std::atomic<uint32_t> g_firstCallInputs{0};
 std::atomic<bool> g_firstCallSeen{false};
 // Set when vrdesktop.dll is unloaded (desktop view closed) so that anything the
@@ -809,6 +811,12 @@ void FlushPendingLogs() {
         ProxyLog("Hooked_SendInput: first intercepted call (cInputs=%u) - hook is live",
                  g_firstCallInputs.load(std::memory_order_relaxed));
     }
+    if (flags & kLogTaskView) {
+        ProxyLog("Swallowed SteamVR's synthetic Win+Tab (Task View fallback)");
+    }
+    if (flags & kLogWinBatch) {
+        ProxyLog("Passed through a Windows-key batch that was not a complete Win+Tab");
+    }
 }
 
 DWORD WINAPI SenderThread(LPVOID) {
@@ -952,6 +960,40 @@ DWORD WINAPI SenderThread(LPVOID) {
 // Hook
 // ---------------------------------------------------------------------------
 
+// SteamVR 1.21 and later fall back to Task View whenever a window it believes it
+// cannot interact with takes input focus, so clicking an elevated window throws
+// the user straight back out of it. That fallback is a synthetic Win+Tab, and it
+// is pointless once the input bridge makes the window usable, so the combination
+// is swallowed here. Physical key presses never travel through SendInput, which
+// means the user's own Win+Tab is unaffected.
+bool IsSyntheticTaskView(const INPUT* in, UINT count) {
+    bool winDown = false;
+    bool tabDown = false;
+
+    for (UINT i = 0; i < count; ++i) {
+        const INPUT& e = in[i];
+        if (e.type != INPUT_KEYBOARD) continue;
+        if (e.ki.dwFlags & KEYEVENTF_KEYUP) continue;
+
+        const WORD vk = e.ki.wVk;
+        if (vk == VK_LWIN || vk == VK_RWIN) winDown = true;
+        else if (vk == VK_TAB) tabDown = true;
+    }
+    return winDown && tabDown;
+}
+
+// True for any batch that presses a Windows key. Used only for diagnostics, so
+// that a different trigger shape shows up in the log instead of failing silently.
+bool HasWinKeyDown(const INPUT* in, UINT count) {
+    for (UINT i = 0; i < count; ++i) {
+        const INPUT& e = in[i];
+        if (e.type != INPUT_KEYBOARD) continue;
+        if (e.ki.dwFlags & KEYEVENTF_KEYUP) continue;
+        if (e.ki.wVk == VK_LWIN || e.ki.wVk == VK_RWIN) return true;
+    }
+    return false;
+}
+
 UINT WINAPI Hooked_SendInput(UINT cInputs, LPINPUT pInputs, int cbSize) {
     PFN_SendInput original = g_origSendInput ? g_origSendInput : g_user32SendInput;
     if (!original) return 0;  // cannot happen: resolved at initialisation
@@ -966,6 +1008,18 @@ UINT WINAPI Hooked_SendInput(UINT cInputs, LPINPUT pInputs, int cbSize) {
         !g_enabled.load(std::memory_order_relaxed) ||
         !g_helperReady.load(std::memory_order_relaxed)) {
         return original(cInputs, pInputs, cbSize);
+    }
+
+    // Suppress SteamVR's Task View fallback before anything else: it would undo
+    // the very interaction this feature exists to provide.
+    if (IsSyntheticTaskView(pInputs, cInputs)) {
+        g_pendingLogFlags.fetch_or(kLogTaskView);
+        return cInputs;
+    }
+    if (HasWinKeyDown(pInputs, cInputs)) {
+        // A different Windows-key combination (Win+D from the show-desktop button,
+        // for example). Pass it through, but leave a trace for diagnosis.
+        g_pendingLogFlags.fetch_or(kLogWinBatch);
     }
 
     if (cInputs > ShrvInput::kMaxInputsPerPacket) {

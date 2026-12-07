@@ -138,6 +138,18 @@ Once a press begins, the whole press/release cycle stays on the helper; otherwis
 `UP` event could be dropped by UIPI when a drag crosses into a normal window, leaving a stuck
 button. The helper also releases every tracked key and button when the client disconnects.
 
+### Task View fallback
+
+Since SteamVR 1.21, the desktop view opens Task View whenever a window it cannot interact with
+gains input focus (*Display Task View if a non-interactable window gains input focus in Desktop
+View*). That check is based on the window's integrity level and is independent of the input bridge,
+so without further work it would throw the user back out of the window they just clicked.
+
+While this component is enabled the proxy recognises that synthetic `Win+Tab` and drops it. Physical
+key presses never travel through `SendInput`, so a real `Win+Tab` still works, and other synthetic
+combinations such as the show-desktop button's `Win+D` are passed through unchanged and recorded in
+the log.
+
 ### Security model
 
 The helper is an input bridge between medium and high integrity, so it is locked down:
