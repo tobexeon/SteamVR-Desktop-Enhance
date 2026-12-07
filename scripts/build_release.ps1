@@ -58,7 +58,7 @@ foreach ($d in @('src', 'scripts', 'installer', 'files')) {
         Copy-Item -LiteralPath $src -Destination $stageDir -Recurse -Force
     }
 }
-foreach ($f in @('README.md', 'CHANGELOG.md', 'LICENSE')) {
+foreach ($f in @('README.md', 'README.zh-CN.md', 'CHANGELOG.md', 'LICENSE')) {
     $p = Join-Path $repoRoot $f
     if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stageDir -Force }
 }

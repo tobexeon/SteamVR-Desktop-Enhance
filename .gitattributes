@@ -1,0 +1,20 @@
+# Normalise line endings on checkout so the tree stays consistent across platforms
+* text=auto
+
+# Windows-specific sources and scripts keep CRLF
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf
+*.iss   text eol=crlf
+*.ini   text eol=crlf
+
+# Portable sources use LF
+*.cpp   text eol=lf
+*.h     text eol=lf
+*.asm   text eol=lf
+*.def   text eol=lf
+*.md    text eol=lf
+
+# Binaries are never touched
+*.dll   binary
+*.exe   binary
+*.zip   binary

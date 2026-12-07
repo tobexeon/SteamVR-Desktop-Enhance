@@ -1,12 +1,13 @@
-﻿; SteamVR Desktop Enhance - Inno Setup 安装脚本
-; 编译：iscc /DMyVersion=2.0.0 sde.iss
+﻿; SteamVR Desktop Enhance - Inno Setup script
+; Build: iscc /DMyVersion=2.0.0 sde.iss
 ;
-; 设计要点：
-;  * dxgi.dll 与 ini 装进 SteamVR 目录，但标记 uninsneveruninstall —— 卸载时由
-;    CurUninstallStepChanged 自己决定「还原第三方备份」还是「删除」，避免 Inno
-;    在还原之后又把文件删掉。
-;  * 所有提权组件（服务、计划任务、HKLM 白名单）由安装程序以管理员身份一次性装好，
-;    之后用户开 SteamVR 不会再遇到任何 UAC 提示。
+; Design notes:
+;  * dxgi.dll and the ini are installed into the SteamVR directory but flagged
+;    uninsneveruninstall: removal is handled by CurUninstallStepChanged so that a
+;    third-party dxgi.dll can be restored from .orig.bak instead of deleted.
+;  * All elevated components (service, scheduled task, HKLM whitelist) are created
+;    once by this installer, so starting SteamVR never raises a UAC prompt.
+;  * The three features are independent tasks; at least one must be selected.
 
 #ifndef MyVersion
   #define MyVersion "2.0.0"
@@ -18,6 +19,7 @@ AppName=SteamVR Desktop Enhance
 AppVersion={#MyVersion}
 AppVerName=SteamVR Desktop Enhance {#MyVersion}
 AppPublisher=SteamVR Desktop Enhance
+AppComments=HDR colour correction, elevated-window input and optional UAC guard for the SteamVR desktop view.
 DefaultDirName={autopf}\SteamVR Desktop Enhance
 DefaultGroupName=SteamVR Desktop Enhance
 DisableProgramGroupPage=yes
@@ -32,25 +34,47 @@ ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\sde_diag.exe
 UninstallDisplayName=SteamVR Desktop Enhance
 MinVersion=10.0.17763
-; 不使用 Inno 自带的「关闭占用文件的应用程序」检测：它关不掉我们的服务和
-; 正在运行的 SteamVR，只会弹出「安装程序无法自动关闭所有应用程序」并卡住。
-; 改由 PrepareToInstall 精确停服务、杀辅助进程、必要时提示退出 SteamVR。
+; Do not use Inno's own "close applications" pass: it cannot close our service,
+; the input helper or a running SteamVR, so it only produces an unresolvable
+; "Setup was unable to automatically close all applications" dialog.
+; PrepareToInstall stops these components explicitly instead.
 CloseApplications=no
 RestartApplications=no
 
 [Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
 Name: "zh"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
+[CustomMessages]
+en.TaskGroup=Components:
+en.TaskHdr=HDR colour correction for the desktop view (recommended)
+en.TaskAdminInput=Allow the desktop view to control elevated windows
+en.TaskUacGuard=Temporarily suppress UAC prompts while SteamVR is running (restored on exit)
+en.OverviewTitle=Overview
+en.OverviewSubtitle=What each component does
+en.MsgNoTaskSelected=Please select at least one component.
+en.MsgRegisteringService=Registering background service...
+
+zh.TaskGroup=功能选择：
+zh.TaskHdr=HDR 色彩修复（推荐）
+zh.TaskAdminInput=允许桌面视图操作管理员窗口
+zh.TaskUacGuard=SteamVR 运行期间临时抑制 UAC 提示（退出后自动还原）
+zh.OverviewTitle=功能简介
+zh.OverviewSubtitle=各组件的作用与系统影响
+zh.MsgNoTaskSelected=请至少选择一个功能组件。
+zh.MsgRegisteringService=正在注册后台服务...
+
 [Tasks]
-Name: "admininput"; Description: "启用「桌面视图操作管理员窗口」（安装输入辅助进程，登录自启）"; GroupDescription: "功能选择："
-Name: "uacguard"; Description: "SteamVR 运行期间临时抑制 UAC 提权提示（SteamVR 退出后自动还原原设置）"; GroupDescription: "功能选择："; Flags: unchecked
+Name: "hdr"; Description: "{cm:TaskHdr}"; GroupDescription: "{cm:TaskGroup}"
+Name: "admininput"; Description: "{cm:TaskAdminInput}"; GroupDescription: "{cm:TaskGroup}"
+Name: "uacguard"; Description: "{cm:TaskUacGuard}"; GroupDescription: "{cm:TaskGroup}"; Flags: unchecked
 
 [Files]
-; 透明代理与配置：目标目录在运行时由 DetectSteamVR 决定
-Source: "..\files\dxgi.dll"; DestDir: "{code:GetSteamVRBin}"; Flags: ignoreversion uninsneveruninstall
-Source: "..\files\steamvr_desktop_enhance.ini"; DestDir: "{code:GetSteamVRBin}"; Flags: onlyifdoesntexist uninsneveruninstall
+; Transparent proxy and configuration: destination resolved at runtime by DetectSteamVR
+Source: "..\files\dxgi.dll"; DestDir: "{code:GetSteamVRBin}"; Flags: ignoreversion uninsneveruninstall; Tasks: hdr
+Source: "..\files\steamvr_desktop_enhance.ini"; DestDir: "{code:GetSteamVRBin}"; Flags: onlyifdoesntexist uninsneveruninstall; Check: NeedsIni
 
-; 提权组件（固定在 Program Files，用户不可写）
+; Elevated components (fixed under Program Files, not writable by users)
 Source: "..\files\sde_input_helper.exe"; DestDir: "{app}"; Flags: ignoreversion; Tasks: admininput
 Source: "..\files\sde_service.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\files\sde_diag.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -58,11 +82,12 @@ Source: "register_task.ps1"; DestDir: "{app}"; Flags: ignoreversion; Tasks: admi
 Source: "unregister_task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-; 只有卸载入口；诊断工具是排错用的命令行程序，不占开始菜单
-Name: "{group}\卸载 SteamVR Desktop Enhance"; Filename: "{uninstallexe}"
+; Only an uninstall entry; the diagnostic tool is a command-line utility
+Name: "{group}\卸载 SteamVR Desktop Enhance"; Filename: "{uninstallexe}"; Languages: zh
+Name: "{group}\Uninstall SteamVR Desktop Enhance"; Filename: "{uninstallexe}"; Languages: en
 
 [InstallDelete]
-; 清理早期版本留下的「诊断工具」快捷方式
+; Remove the diagnostic shortcut created by earlier builds
 Type: files; Name: "{group}\诊断工具.lnk"
 
 [Registry]
@@ -71,7 +96,7 @@ Root: HKLM; Subkey: "SOFTWARE\SteamVRDesktopEnhance"; ValueType: string; ValueNa
 Root: HKLM; Subkey: "SOFTWARE\SteamVRDesktopEnhance"; ValueType: dword; ValueName: "UacGuardMode"; ValueData: "{code:GetUacMode}"
 
 [Run]
-Filename: "{app}\sde_service.exe"; Parameters: "install"; StatusMsg: "正在注册后台服务..."; Flags: runhidden waituntilterminated
+Filename: "{app}\sde_service.exe"; Parameters: "install"; StatusMsg: "{cm:MsgRegisteringService}"; Flags: runhidden waituntilterminated; Tasks: uacguard
 
 [UninstallRun]
 Filename: "{app}\sde_service.exe"; Parameters: "uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveService"
@@ -98,6 +123,87 @@ begin
     Result := '1'
   else
     Result := '0';
+end;
+
+{ ---------------------------------------------------------------------------
+  Localised messages. Multi-line text is assembled here rather than through
+  custom messages, so that line breaks never depend on message-file escapes.
+  --------------------------------------------------------------------------- }
+function IsZh(): Boolean;
+begin
+  Result := ActiveLanguage = 'zh';
+end;
+
+function MsgSteamVRNotFound(): String;
+begin
+  if IsZh() then
+    Result := '未能自动定位 SteamVR 安装目录。' + #13#10 + #13#10
+              + '请先通过 Steam 安装 SteamVR，然后重新运行本安装程序。'
+  else
+    Result := 'SteamVR could not be located.' + #13#10 + #13#10
+              + 'Please install SteamVR through Steam and run this installer again.';
+end;
+
+function MsgCannotReplace(const Path: String): String;
+begin
+  if IsZh() then
+    Result := '以下文件仍被其他程序占用，无法替换：' + #13#10 + #13#10 + Path
+              + #13#10 + #13#10
+              + '请重启电脑后重新运行安装程序。'
+  else
+    Result := 'The following file is still in use and cannot be replaced:'
+              + #13#10 + #13#10 + Path + #13#10 + #13#10
+              + 'Please restart Windows and run this installer again.';
+end;
+
+function MsgSteamVRRunning(): String;
+begin
+  if IsZh() then
+    Result := 'SteamVR 正在运行，必须先退出才能更新 dxgi.dll。' + #13#10 + #13#10
+              + '点「是」自动关闭 SteamVR（vrserver / vrmonitor / vrcompositor）；'
+              + '点「否」取消安装，稍后手动退出 SteamVR 再重试。'
+  else
+    Result := 'SteamVR is running and must be closed before dxgi.dll can be updated.'
+              + #13#10 + #13#10
+              + 'Click Yes to close SteamVR automatically (vrserver / vrmonitor / vrcompositor), '
+              + 'or No to cancel and close it manually.';
+end;
+
+function MsgInstallCancelled(): String;
+begin
+  if IsZh() then
+    Result := '安装已取消：请先退出 SteamVR，然后重新运行安装程序。'
+  else
+    Result := 'Installation cancelled. Please close SteamVR, then run this installer again.';
+end;
+
+function MsgTaskFailed(const Code: String): String;
+begin
+  if IsZh() then
+    Result := '「允许桌面视图操作管理员窗口」所需的计划任务注册失败（代码 ' + Code + '）。'
+              + #13#10 + #13#10 + '其余组件已安装完成，可重新运行本安装程序修复该任务。'
+  else
+    Result := 'The scheduled task required by "Allow the desktop view to control elevated '
+              + 'windows" could not be registered (code ' + Code + ').' + #13#10 + #13#10
+              + 'All other components were installed. Run this installer again to repair the task.';
+end;
+
+function MsgUninstallSteamVRRunning(): String;
+begin
+  if IsZh() then
+    Result := 'SteamVR 正在运行，需要先退出才能移除 dxgi.dll。' + #13#10 + #13#10
+              + '点「是」自动关闭 SteamVR；点「否」跳过（dxgi.dll 将保留，可稍后手动删除）。'
+  else
+    Result := 'SteamVR is running and must be closed before dxgi.dll can be removed.'
+              + #13#10 + #13#10
+              + 'Click Yes to close it automatically, or No to skip '
+              + '(dxgi.dll will be left in place).';
+end;
+
+{ The ini carries the runtime switches of both the proxy and the input helper. }
+function NeedsIni(): Boolean;
+begin
+  Result := WizardIsTaskSelected('hdr') or WizardIsTaskSelected('admininput');
 end;
 
 function ReplaceSlash(const S: String): String;
@@ -190,9 +296,92 @@ begin
   Result := True;
   if not DetectSteamVR() then
   begin
-    MsgBox('未能自动定位 SteamVR 安装目录。' + #13#10 + #13#10 +
-           '请先通过 Steam 安装 SteamVR，确认它位于默认位置后再运行本安装程序。',
-           mbError, MB_OK);
+    MsgBox(MsgSteamVRNotFound(), mbError, MB_OK);
+    Result := False;
+  end;
+end;
+
+{ ---------------------------------------------------------------------------
+  Overview page: one short paragraph per component, in the active language.
+  --------------------------------------------------------------------------- }
+procedure BuildOverview(var Text: String);
+begin
+  if ActiveLanguage = 'zh' then
+    Text :=
+      'SteamVR Desktop Enhance 为 SteamVR 桌面视图补充三项独立能力，可按需勾选。' + #13#10 + #13#10 +
+      '1. HDR 色彩修复' + #13#10 +
+      '   显示器开启 Windows HDR 后，SteamVR 原生桌面视图未做色调映射，画面会过曝发白。' + #13#10 +
+      '   本组件以透明代理 dxgi.dll 接管桌面捕获：改用 FP16 scRGB 采集，经 BT.2390 色调' + #13#10 +
+      '   映射与广色域压缩后输出正常的 SDR 画面。仅在 vrdashboard.exe 内生效，其余进程' + #13#10 +
+      '   与全部 VR 游戏透传系统原版 dxgi.dll。' + #13#10 + #13#10 +
+      '2. 允许桌面视图操作管理员窗口' + #13#10 +
+      '   Windows UIPI 禁止普通权限进程向管理员窗口发送输入，因此桌面视图点不动任务管理器、' + #13#10 +
+      '   管理员命令行等窗口。本组件安装一个高完整性输入辅助进程，仅在目标窗口属于管理员' + #13#10 +
+      '   级别时转发输入；普通窗口仍走系统原生路径，行为与延迟不变。' + #13#10 + #13#10 +
+      '3. SteamVR 运行期间临时抑制 UAC 提示' + #13#10 +
+      '   后台服务在 SteamVR 启动时暂时关闭提权提示，SteamVR 退出后自动还原为进入前的设置' + #13#10 +
+      '   （原值持久化保存，服务异常重启也会补还原）。不修改 EnableLUA，也不需要重启。' + #13#10 + #13#10 +
+      '安装程序不会修改 SteamVR 的任何原版文件；卸载时会移除全部组件，并还原安装前存在的' + #13#10 +
+      '第三方 dxgi.dll。'
+  else
+    Text :=
+      'SteamVR Desktop Enhance adds three independent capabilities to the SteamVR desktop view.' + #13#10 +
+      'Select the ones you need.' + #13#10 + #13#10 +
+      '1. HDR colour correction' + #13#10 +
+      '   With Windows HDR enabled, the native desktop view captures the desktop without tone' + #13#10 +
+      '   mapping, which makes it look washed out. This component takes over desktop capture' + #13#10 +
+      '   through a transparent dxgi.dll proxy: it captures FP16 scRGB and applies BT.2390 tone' + #13#10 +
+      '   mapping plus gamut compression before handing back a normal SDR image. It is active' + #13#10 +
+      '   only inside vrdashboard.exe; every other process and all VR games load the original' + #13#10 +
+      '   system dxgi.dll.' + #13#10 + #13#10 +
+      '2. Allow the desktop view to control elevated windows' + #13#10 +
+      '   Windows UIPI blocks input from medium-integrity processes to elevated windows, so the' + #13#10 +
+      '   desktop view cannot click Task Manager or an elevated console. This component installs' + #13#10 +
+      '   a high-integrity input helper and forwards input only when the target window is elevated;' + #13#10 +
+      '   normal windows keep using the native path with unchanged behaviour and latency.' + #13#10 + #13#10 +
+      '3. Temporarily suppress UAC prompts while SteamVR is running' + #13#10 +
+      '   A background service disables the elevation prompt when SteamVR starts and restores the' + #13#10 +
+      '   exact previous setting when SteamVR exits (the original value is persisted, so a service' + #13#10 +
+      '   restart still restores it). EnableLUA is never touched and no reboot is required.' + #13#10 + #13#10 +
+      'No original SteamVR file is modified. Uninstalling removes every component and restores a' + #13#10 +
+      'third-party dxgi.dll if one existed before installation.';
+end;
+
+procedure InitializeWizard();
+var
+  Page: TWizardPage;
+  Memo: TNewMemo;
+  Text: String;
+begin
+  Page := CreateCustomPage(wpWelcome,
+    ExpandConstant('{cm:OverviewTitle}'),
+    ExpandConstant('{cm:OverviewSubtitle}'));
+
+  Memo := TNewMemo.Create(Page);
+  Memo.Parent := Page.Surface;
+  Memo.Left := 0;
+  Memo.Top := 0;
+  Memo.Width := Page.SurfaceWidth;
+  Memo.Height := Page.SurfaceHeight;
+  Memo.ReadOnly := True;
+  Memo.ScrollBars := ssVertical;
+  Memo.WordWrap := True;
+  Memo.Color := clWindow;
+  Memo.Font.Size := 9;
+
+  BuildOverview(Text);
+  Memo.Text := Text;
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (CurPageID = wpSelectTasks) and
+     (not WizardIsTaskSelected('hdr')) and
+     (not WizardIsTaskSelected('admininput')) and
+     (not WizardIsTaskSelected('uacguard')) then
+  begin
+    MsgBox(ExpandConstant('{cm:MsgNoTaskSelected}'), mbError, MB_OK);
     Result := False;
   end;
 end;
@@ -212,7 +401,8 @@ begin
   Exec(FileName, Params, '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
-// 能不能独占写入这个文件？正在被进程映射的 exe/dll 会拒绝，正是我们要探测的。
+{ Can this file be opened for exclusive write? Files mapped as images (exe/dll)
+  in a running process refuse it, which is exactly what we need to detect. }
 function CanWriteFile(const FileName: String): Boolean;
 var
   FS: TFileStream;
@@ -232,7 +422,7 @@ end;
 
 procedure StopSteamVRProcesses();
 begin
-  // vrdashboard 关掉无害，SteamVR 会按需重新拉起；其余三个是主进程。
+  { vrdashboard is restarted on demand by SteamVR; the others are its main processes. }
   KillProcess('vrdashboard.exe');
   KillProcess('vrwebhelper.exe');
   KillProcess('vrmonitor.exe');
@@ -241,7 +431,7 @@ begin
   Sleep(3000);
 end;
 
-// 在文件拷贝之前把一切占用者清掉。返回非空字符串 = 中止安装。
+{ Release every file lock before the copy phase. A non-empty result aborts setup. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Dst: String;
@@ -250,7 +440,7 @@ begin
   Result := '';
   NeedsRestart := False;
 
-  // 1) 先摘掉我们自己的常驻组件：服务映像被锁住时覆盖会静默失败
+  { 1) Our own resident components: a mapped service image silently blocks overwrite. }
   RunQuiet(ExpandConstant('{app}\sde_service.exe'), 'task-remove');
   RunQuiet(ExpandConstant('{sys}\sc.exe'), 'stop SteamVRDesktopEnhance');
   Sleep(2000);
@@ -258,10 +448,10 @@ begin
   KillProcess('sde_input_helper.exe');
   KillProcess('sde_diag.exe');
 
-  // 2) 桌面视图持有 dxgi.dll 的映像映射，必须先退出
+  { 2) The desktop view maps dxgi.dll, so it has to exit first. }
   KillProcess('vrdashboard.exe');
 
-  // 3) SteamVR 主进程若还开着，dxgi.dll 依然被锁，问用户要不要一起关
+  { 3) If a SteamVR main process still holds dxgi.dll, offer to close it. }
   Dst := AddBackslash(SteamVRBin) + 'dxgi.dll';
   Attempts := 0;
   while FileExists(Dst) and (not CanWriteFile(Dst)) do
@@ -269,21 +459,18 @@ begin
     Inc(Attempts);
     if Attempts > 4 then
     begin
-      Result := '无法替换以下文件，它仍被其他程序占用：' + #13#10 + Dst + #13#10 + #13#10 +
-                '请重启电脑后重新运行安装程序。';
+      Result := MsgCannotReplace(Dst);
       Exit;
     end;
 
     if WizardSilent() then
       StopSteamVRProcesses()
-    else if MsgBox('SteamVR 正在运行，必须先退出才能更新 dxgi.dll。' + #13#10 + #13#10 +
-                   '点「是」由安装程序自动关闭 SteamVR（vrserver / vrmonitor / vrcompositor），' +
-                   '点「否」取消安装，稍后手动退出 SteamVR 再重试。',
+    else if MsgBox(MsgSteamVRRunning(),
                    mbConfirmation, MB_YESNO) = IDYES then
       StopSteamVRProcesses()
     else
     begin
-      Result := '安装已取消：请先退出 SteamVR，然后重新运行安装程序。';
+      Result := MsgInstallCancelled();
       Exit;
     end;
   end;
@@ -301,9 +488,7 @@ begin
   if Code <> 0 then
   begin
     if not WizardSilent() then
-      MsgBox('「桌面视图操作管理员窗口」所需的计划任务注册失败（代码 ' + IntToStr(Code) + '）。' + #13#10 + #13#10 +
-             '其余功能已安装完成。可稍后重新运行本安装程序修复该任务。',
-             mbError, MB_OK);
+      MsgBox(MsgTaskFailed(IntToStr(Code)), mbError, MB_OK);
   end;
 end;
 
@@ -321,20 +506,23 @@ var
 begin
   if CurStep = ssInstall then
   begin
-    // 占用者已在 PrepareToInstall 里清干净，这里只做第三方 dxgi 的备份
-    Dst := AddBackslash(SteamVRBin) + 'dxgi.dll';
-    Bak := Dst + '.orig.bak';
-    if FileExists(Dst) and (not FileExists(Bak)) then
+    { Occupants were already released in PrepareToInstall; only the backup remains. }
+    if WizardIsTaskSelected('hdr') then
     begin
-      // 只备份「不是我们自己的」dxgi.dll；旧版代理不需要备份，
-      // 否则卸载时会把过期版本还原回去。
-      if not FileContains(Dst, 'STEAMVR_HDR_PROXY_FORCE') then
-        CopyFile(Dst, Bak, False);
+      Dst := AddBackslash(SteamVRBin) + 'dxgi.dll';
+      Bak := Dst + '.orig.bak';
+      if FileExists(Dst) and (not FileExists(Bak)) then
+      begin
+        { Back up only foreign dxgi.dll files; an older build of our own proxy must
+          not be restored later, otherwise uninstall would roll back to a stale version. }
+        if not FileContains(Dst, 'STEAMVR_HDR_PROXY_FORCE') then
+          CopyFile(Dst, Bak, False);
+      end;
     end;
   end
   else if CurStep = ssPostInstall then
   begin
-    // 从 1.x（SteamVR-Desktop-HDR-Fix）迁移：清掉旧任务、旧目录、旧注册表键
+    { Migrate from 1.x (SteamVR-Desktop-HDR-Fix): drop the old task, directory and key. }
     RunQuiet(ExpandConstant('{sysnative}\schtasks.exe'),
              '/delete /tn "SteamVRHdrFixInputHelper" /f');
     KillProcess('vrdashboard_input_helper.exe');
@@ -345,6 +533,11 @@ begin
       RegisterInputTask()
     else
       UnregisterInputTask();
+
+    { [Run] registers the service only when the UAC guard is selected; make sure a
+      previously installed service is removed when the user deselects it now. }
+    if not WizardIsTaskSelected('uacguard') then
+      RunQuiet(ExpandConstant('{app}\sde_service.exe'), 'uninstall');
   end;
 end;
 
@@ -369,11 +562,9 @@ begin
 
       Dst := AddBackslash(SteamVRBin) + 'dxgi.dll';
 
-      // 主进程还开着时 dxgi.dll 被锁定，删/还原都会失败
       if FileExists(Dst) and (not CanWriteFile(Dst)) then
       begin
-        if MsgBox('SteamVR 正在运行，需要先退出才能移除 dxgi.dll。' + #13#10 + #13#10 +
-                  '点「是」自动关闭 SteamVR，点「否」跳过（dxgi.dll 将保留，可稍后手动删除）。',
+        if MsgBox(MsgUninstallSteamVRRunning(),
                   mbConfirmation, MB_YESNO) = IDYES then
           StopSteamVRProcesses();
       end;
@@ -384,7 +575,8 @@ begin
         CopyFile(Bak, Dst, False);
         DeleteFile(Bak);
       end
-      else
+      else if FileContains(Dst, 'STEAMVR_HDR_PROXY_FORCE') then
+        { Delete only our own proxy; a foreign dxgi.dll must survive the uninstall. }
         DeleteFile(Dst);
 
       Ini := AddBackslash(SteamVRBin) + 'steamvr_desktop_enhance.ini';

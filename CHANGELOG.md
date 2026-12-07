@@ -10,6 +10,10 @@
 ### 新增
 - **标准安装/卸载程序**（Inno Setup）：写入「应用和功能」、自动定位 SteamVR、按功能勾选安装，
   卸载时精确还原（含第三方 `dxgi.dll` 的 `.orig.bak` 备份还原）。
+- **安装向导提供功能简介页**：逐条说明三个组件的作用与系统影响，并支持中英文界面
+  （随系统语言自动选择，可手动切换）。
+- **三项功能改为独立复选框**：HDR 色彩修复、管理员窗口输入、UAC 抑制可任意组合；未勾选
+  管理员窗口输入时自动注销计划任务并结束辅助进程，未勾选 UAC 抑制时不注册服务。
 - **可选「SteamVR 运行期间临时抑制 UAC 提权提示」**：新增 `sde_service.exe` 后台服务
   （`SteamVRDesktopEnhance`，LocalSystem，延迟自动启动）。检测到 SteamVR 启动时把
   `ConsentPromptBehaviorAdmin` 压到 `0`，SteamVR 退出后**还原为进入前的原值**（原值连同
