@@ -1,4 +1,4 @@
-# 一键打包脚本：编译全部产物并生成 dist\SteamVR-Desktop-HDR-Fix-v<版本>.zip 及 SHA256
+# 一键构建脚本：编译全部二进制 -> 生成安装程序 -> 生成源码包与 SHA256
 $ErrorActionPreference = 'Stop'
 
 $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -15,90 +15,69 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
     throw "无法从 src\version.h 解析版本号：$versionHeader"
 }
 
-$PackageName = "SteamVR-Desktop-HDR-Fix-v$Version"
-
 Write-Host "========================================================" -ForegroundColor Cyan
-Write-Host "  Building $PackageName" -ForegroundColor Cyan
+Write-Host "  SteamVR Desktop Enhance $Version" -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
 
 # 1. 编译 C++ / ASM 二进制
 $buildCmd = Join-Path $repoRoot 'src\build.cmd'
-if (-not (Test-Path -LiteralPath $buildCmd)) {
-    throw "找不到编译脚本：$buildCmd"
-}
+if (-not (Test-Path -LiteralPath $buildCmd)) { throw "找不到编译脚本：$buildCmd" }
 
-Write-Host '[1/4] 正在调用 src\build.cmd 编译全部二进制...' -ForegroundColor Cyan
+Write-Host '[1/4] 编译二进制...' -ForegroundColor Cyan
 & cmd.exe /c "`"$buildCmd`""
-if ($LASTEXITCODE -ne 0) {
-    throw "src\build.cmd 编译失败（退出码 $LASTEXITCODE）。"
-}
+if ($LASTEXITCODE -ne 0) { throw "src\build.cmd 编译失败（退出码 $LASTEXITCODE）。" }
 
-$requiredFiles = @(
-    'files\dxgi.dll',
-    'files\vrdashboard_input_helper.exe',
-    'files\steamvr_hdr_fix_diag.exe',
-    'files\steamvr_hdr_fix.ini',
-    'README.md',
-    'LICENSE',
-    'CHANGELOG.md',
-    '一键安装SteamVR桌面HDR修复.cmd',
-    '一键卸载SteamVR桌面HDR修复.cmd'
-)
-foreach ($rel in $requiredFiles) {
-    $full = Join-Path $repoRoot $rel
-    if (-not (Test-Path -LiteralPath $full)) {
-        throw "缺少发布必需文件：$full"
+# 2. 生成安装程序
+Write-Host '[2/4] 生成安装程序...' -ForegroundColor Cyan
+$iscc = @(
+    'C:\Program Files\Inno Setup 7\iscc.exe',
+    'C:\Program Files (x86)\Inno Setup 7\iscc.exe',
+    'C:\Program Files\Inno Setup 6\iscc.exe',
+    'C:\Program Files (x86)\Inno Setup 6\iscc.exe'
+) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+
+if (-not $iscc) { throw '未找到 iscc.exe，请先安装 Inno Setup 6/7。' }
+
+$iss = Join-Path $repoRoot 'installer\sde.iss'
+& $iscc "/DMyVersion=$Version" $iss | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Inno Setup 编译失败（退出码 $LASTEXITCODE）。" }
+
+$setupPath = Join-Path $repoRoot "dist\SteamVR-Desktop-Enhance-Setup-$Version.exe"
+if (-not (Test-Path -LiteralPath $setupPath)) { throw "未生成安装程序：$setupPath" }
+
+# 3. 生成源码包（供自行编译/审计）
+Write-Host '[3/4] 生成源码包...' -ForegroundColor Cyan
+$stageName = "SteamVR-Desktop-Enhance-$Version-src"
+$stageDir  = Join-Path $env:TEMP $stageName
+if (Test-Path -LiteralPath $stageDir) { Remove-Item -LiteralPath $stageDir -Recurse -Force }
+New-Item -ItemType Directory -Path $stageDir -Force | Out-Null
+
+foreach ($d in @('src', 'scripts', 'installer', 'files')) {
+    $src = Join-Path $repoRoot $d
+    if (Test-Path -LiteralPath $src) {
+        Copy-Item -LiteralPath $src -Destination $stageDir -Recurse -Force
     }
 }
-
-# 2. 清理并组装 dist 目录
-Write-Host '[2/4] 正在组装发布目录...' -ForegroundColor Cyan
-$distRoot = Join-Path $repoRoot 'dist'
-if (Test-Path -LiteralPath $distRoot) {
-    Remove-Item -LiteralPath $distRoot -Recurse -Force
+foreach ($f in @('README.md', 'CHANGELOG.md', 'LICENSE')) {
+    $p = Join-Path $repoRoot $f
+    if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p -Destination $stageDir -Force }
 }
+Get-ChildItem -LiteralPath $stageDir -Recurse -Include '*.obj', '*.lib', '*.exp', '*.res', '*.pdb' |
+    Remove-Item -Force -ErrorAction SilentlyContinue
 
-$stageDir = Join-Path $distRoot $PackageName
-$stageFiles   = Join-Path $stageDir 'files'
-$stageScripts = Join-Path $stageDir 'scripts'
-$stageSrc     = Join-Path $stageDir 'src'
-
-New-Item -ItemType Directory -Path $stageFiles, $stageScripts, $stageSrc -Force | Out-Null
-
-foreach ($top in @('README.md', 'LICENSE', 'CHANGELOG.md', '一键安装SteamVR桌面HDR修复.cmd', '一键卸载SteamVR桌面HDR修复.cmd')) {
-    Copy-Item -LiteralPath (Join-Path $repoRoot $top) -Destination $stageDir -Force
-}
-
-foreach ($f in @('dxgi.dll', 'vrdashboard_input_helper.exe', 'steamvr_hdr_fix_diag.exe', 'steamvr_hdr_fix.ini')) {
-    Copy-Item -LiteralPath (Join-Path $repoRoot "files\$f") -Destination $stageFiles -Force
-}
-
-Get-ChildItem -LiteralPath (Join-Path $repoRoot 'scripts') -Filter '*.ps1' -File | ForEach-Object {
-    Copy-Item -LiteralPath $_.FullName -Destination $stageScripts -Force
-}
-
-$srcAllowedExts = @('.cpp', '.h', '.asm', '.def', '.manifest', '.rc', '.cmd')
-Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -File | ForEach-Object {
-    if ($srcAllowedExts -contains $_.Extension.ToLowerInvariant()) {
-        Copy-Item -LiteralPath $_.FullName -Destination $stageSrc -Force
-    }
-}
-
-# 3. 压缩打包 zip
-Write-Host '[3/4] 正在生成 Zip 发布包...' -ForegroundColor Cyan
-$zipPath = Join-Path $distRoot "$PackageName.zip"
+$zipPath = Join-Path $repoRoot "dist\$stageName.zip"
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 [System.IO.Compression.ZipFile]::CreateFromDirectory(
-    $stageDir,
-    $zipPath,
-    [System.IO.Compression.CompressionLevel]::Optimal,
-    $true
-)
+    $stageDir, $zipPath, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+Remove-Item -LiteralPath $stageDir -Recurse -Force
 
 # 4. 输出校验信息
 Write-Host '[4/4] 生成完成：' -ForegroundColor Green
-$zipItem = Get-Item -LiteralPath $zipPath
-$hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-Write-Host ("  包路径 : {0}" -f $zipPath)
-Write-Host ("  大小   : {0:N0} bytes ({1:N2} KB)" -f $zipItem.Length, ($zipItem.Length / 1KB))
-Write-Host ("  SHA256 : {0}" -f $hash)
+foreach ($p in @($setupPath, $zipPath)) {
+    $item = Get-Item -LiteralPath $p
+    $hash = (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host ("  {0}" -f $item.Name)
+    Write-Host ("    大小   : {0:N0} bytes ({1:N2} MB)" -f $item.Length, ($item.Length / 1MB))
+    Write-Host ("    SHA256 : {0}" -f $hash)
+}
