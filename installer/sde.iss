@@ -58,8 +58,12 @@ Source: "register_task.ps1"; DestDir: "{app}"; Flags: ignoreversion; Tasks: admi
 Source: "unregister_task.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\诊断工具"; Filename: "{app}\sde_diag.exe"
+; 只有卸载入口；诊断工具是排错用的命令行程序，不占开始菜单
 Name: "{group}\卸载 SteamVR Desktop Enhance"; Filename: "{uninstallexe}"
+
+[InstallDelete]
+; 清理早期版本留下的「诊断工具」快捷方式
+Type: files; Name: "{group}\诊断工具.lnk"
 
 [Registry]
 Root: HKLM; Subkey: "SOFTWARE\SteamVRDesktopEnhance"; ValueType: string; ValueName: "SteamVRBinDir"; ValueData: "{code:GetSteamVRBin}"; Flags: uninsdeletekey

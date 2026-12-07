@@ -23,6 +23,8 @@
   `steamvr_desktop_enhance.ini`，日志 `steamvr_desktop_enhance.log`。
 - 安装程序自带从 1.x 的迁移：清理旧计划任务 `SteamVRHdrFixInputHelper`、
   `%ProgramFiles%\SteamVR-HDR-Fix\` 与 `HKLM\SOFTWARE\SteamVRHdrFix`。
+- 开始菜单只保留「卸载」一项：诊断工具是命令行排错程序，不再创建快捷方式
+  （升级时自动清理旧版留下的那个）。
 
 ### 修复
 - **安装程序弹出「无法自动关闭所有应用程序」并卡住**：Inno 默认会自己扫描被占用的文件，
