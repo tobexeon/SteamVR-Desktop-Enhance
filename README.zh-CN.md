@@ -124,15 +124,26 @@ Windows 的 UIPI（用户界面特权隔离）禁止中完整性进程向高完�
 进程侧；否则拖拽跨入普通窗口时对应的 `UP` 事件会被 UIPI 丢弃，导致按键卡死。客户端断开时，
 辅助进程会补发所有已记录的按键与鼠标状态。
 
-### 任务视图兜底
+### 窗口切换器兜底
 
-SteamVR 1.21 起，桌面视图在「无法交互的窗口」获得输入焦点时会主动弹出任务视图（官方说明：
-*Display Task View if a non-interactable window gains input focus in Desktop View*）。该判断基于
-窗口完整性级别，与本程序的输入转发无关，若不处理，用户刚点开的管理员窗口会立刻被弹回任务视图。
+桌面视图会先探测前台窗口所属的进程，以此判断能否与它交互。它调用的是
+`OpenProcess(PROCESS_QUERY_INFORMATION)`，而系统对高完整性目标一律返回 `ERROR_ACCESS_DENIED`，
+SteamVR 随后记录
 
-启用本组件时，代理会识别并丢弃这一次合成的 `Win+Tab`。物理键盘的 `Win+Tab` 不经过
-`SendInput`，因此仍然有效；其他合成组合键（例如「显示桌面」按钮的 `Win+D`）原样放行，并在
-日志中留下记录。
+```
+Will not cache name for PID: <pid>, reason: 5
+Unable to interact with foreground window. Displaying window switcher.
+```
+
+并用自己的窗口列表替换桌面视图（外观接近任务视图，但它是 SteamVR 自己的界面，与 `Win+Tab`
+无关）。结果是：即使输入桥已经把点击和按键送进了管理员窗口，用户仍会被弹出去。
+
+启用本组件时，代理会同时 hook 桌面视图进程内的 `OpenProcess`：若请求被拒、且只要求查询权限，
+则改用 `PROCESS_QUERY_LIMITED_INFORMATION` 重试。该权限对高完整性目标是被授予的，且足以完成
+桌面视图所需的全部查询——`QueryFullProcessImageName`、`GetModuleFileNameEx`、
+`OpenProcessToken` + `GetTokenInformation` 均已实测通过。带写权限的请求（`PROCESS_VM_WRITE`、
+`PROCESS_DUP_HANDLE`、`PROCESS_TERMINATE` 等）永不降级，仍然失败。输入桥不可用时该钩子不做
+任何事，SteamVR 原有的兜底保持有效。
 
 ### 安全模型
 

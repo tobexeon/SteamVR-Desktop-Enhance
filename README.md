@@ -138,17 +138,29 @@ Once a press begins, the whole press/release cycle stays on the helper; otherwis
 `UP` event could be dropped by UIPI when a drag crosses into a normal window, leaving a stuck
 button. The helper also releases every tracked key and button when the client disconnects.
 
-### Task View fallback
+### Window switcher fallback
 
-Since SteamVR 1.21, the desktop view opens Task View whenever a window it cannot interact with
-gains input focus (*Display Task View if a non-interactable window gains input focus in Desktop
-View*). That check is based on the window's integrity level and is independent of the input bridge,
-so without further work it would throw the user back out of the window they just clicked.
+The desktop view decides whether it can interact with the foreground window by probing the process
+that owns it. It calls `OpenProcess(PROCESS_QUERY_INFORMATION)`, which Windows denies with
+`ERROR_ACCESS_DENIED` as soon as the target runs at a higher integrity level. SteamVR then logs
 
-While this component is enabled the proxy recognises that synthetic `Win+Tab` and drops it. Physical
-key presses never travel through `SendInput`, so a real `Win+Tab` still works, and other synthetic
-combinations such as the show-desktop button's `Win+D` are passed through unchanged and recorded in
-the log.
+```
+Will not cache name for PID: <pid>, reason: 5
+Unable to interact with foreground window. Displaying window switcher.
+```
+
+and replaces the desktop view with its own window list (similar in appearance to Task View, but it
+is SteamVR's own UI and no `Win+Tab` is involved), which makes an elevated window impossible to work
+with even though the input bridge can already deliver clicks and keys to it.
+
+While this component is enabled the proxy therefore also hooks `OpenProcess` inside the desktop view
+process. A request that is denied, asks only for query access, and comes from the desktop view is
+retried with `PROCESS_QUERY_LIMITED_INFORMATION`, which *is* granted for elevated targets and is
+sufficient for everything the desktop view does with the handle — `QueryFullProcessImageName`,
+`GetModuleFileNameEx`, and `OpenProcessToken` + `GetTokenInformation` all succeed (verified against
+an elevated process from a medium-integrity one). Requests that carry write-like access
+(`PROCESS_VM_WRITE`, `PROCESS_DUP_HANDLE`, `PROCESS_TERMINATE`, …) are never downgraded and keep
+failing. When the bridge is not available the hook does nothing, so SteamVR's fallback stays intact.
 
 ### Security model
 

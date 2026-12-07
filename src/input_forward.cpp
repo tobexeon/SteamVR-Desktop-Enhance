@@ -1,20 +1,26 @@
 // SteamVR Desktop View - elevated input forwarding (client side).
 //
-// Background: vrdesktop.dll (the SteamVR desktop view) injects mouse/keyboard
-// exclusively through USER32!SendInput (verified against the SteamVR 2.x import
-// table - it does not import mouse_event/keybd_event/PostMessage at all).
-// vrdashboard.exe runs at medium integrity, so UIPI silently drops every event
-// aimed at a window owned by an elevated process: the desktop view can see an
-// administrator window but cannot click or type into it.
+// Background: the desktop view modules (vrdesktop.dll and, when the capture path
+// is split out, vrdesktop_graphics_capture.dll) inject mouse/keyboard exclusively
+// through USER32!SendInput - verified against the SteamVR 2.x import tables, which
+// contain no mouse_event/keybd_event/PostMessage at all. vrdashboard.exe runs at
+// medium integrity, so UIPI silently drops every event aimed at a window owned by
+// an elevated process: the desktop view can see an administrator window but cannot
+// click or type into it.
 //
-// This module patches the USER32!SendInput IAT slot of vrdesktop.dll only and,
-// when (and only when) the event is destined for a high-integrity window,
-// forwards it over a named pipe to sde_input_helper.exe, which runs at
-// high integrity in the same interactive session and performs the real
-// SendInput call.
+// This module installs two import hooks in the desktop view process:
+//
+//   * USER32!SendInput - events destined for a high-integrity window are forwarded
+//     over a named pipe to sde_input_helper.exe, which runs at high integrity in
+//     the same interactive session and performs the real SendInput call.
+//   * OpenProcess - the desktop view probes the foreground window's process to
+//     decide whether it can interact with it. A medium-integrity caller is denied
+//     PROCESS_QUERY_INFORMATION for an elevated target, which makes SteamVR give
+//     up and display its window switcher; the denied pure-query request is retried
+//     with PROCESS_QUERY_LIMITED_INFORMATION, which is granted.
 //
 // Everything else - normal windows, games, every other SteamVR process - keeps
-// using the untouched system SendInput, so behaviour and latency are unchanged.
+// using the untouched system functions, so behaviour and latency are unchanged.
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -48,6 +54,11 @@ PFN_SendInput g_origSendInput = nullptr;
 // that Hooked_SendInput can never dereference a null "original" pointer.
 PFN_SendInput g_user32SendInput = nullptr;
 
+using PFN_OpenProcess = HANDLE(WINAPI*)(DWORD, BOOL, DWORD);
+PFN_OpenProcess g_origOpenProcess = nullptr;
+// Same idea as g_user32SendInput: a fallback that is never cleared.
+PFN_OpenProcess g_kernel32OpenProcess = nullptr;
+
 std::atomic<bool> g_initialized{false};
 std::atomic<bool> g_enabled{false};         // steamvr_desktop_enhance.ini [Input] enable_admin_input
 std::atomic<bool> g_helperReady{false};     // pipe connected + handshake accepted
@@ -64,25 +75,14 @@ DWORD g_mySession = 0;
 
 // Pending log lines produced under the loader lock; flushed by the sender thread.
 std::atomic<uint32_t> g_pendingLogFlags{0};
-constexpr uint32_t kLogPatchOk      = 1u << 0;
-constexpr uint32_t kLogPatchFailed  = 1u << 1;
-constexpr uint32_t kLogUnloaded     = 1u << 2;
-constexpr uint32_t kLogFirstCall    = 1u << 3;
-constexpr uint32_t kLogTaskView     = 1u << 4;
-constexpr uint32_t kLogWinBatch     = 1u << 5;
+constexpr uint32_t kLogPatchOk        = 1u << 0;
+constexpr uint32_t kLogPatchFailed    = 1u << 1;
+constexpr uint32_t kLogUnloaded       = 1u << 2;
+constexpr uint32_t kLogFirstCall      = 1u << 3;
+constexpr uint32_t kLogQueryDowngrade = 1u << 4;
 std::atomic<uint32_t> g_firstCallInputs{0};
 std::atomic<bool> g_firstCallSeen{false};
-
-// Bounded sample of the keyboard batches the desktop view injects. SteamVR's
-// Task View fallback is not documented, so when the shape of its synthetic
-// keystroke differs from what the suppression expects, these samples are the
-// only way to see it. Written from the hook, printed by the sender thread.
-constexpr uint32_t kMaxKbdSamples = 16;
-char g_kbdSamples[kMaxKbdSamples][160];
-std::atomic<uint32_t> g_kbdSampleCount{0};
-std::atomic<bool> g_kbdSamplePending{false};
-SRWLOCK g_kbdSampleLock = SRWLOCK_INIT;
-uint32_t g_kbdSamplePrinted = 0;  // sender thread only
+std::atomic<DWORD> g_lastDowngradePid{0};
 // Set when vrdesktop.dll is unloaded (desktop view closed) so that anything the
 // helper still holds down is released even though the pipe stays connected.
 std::atomic<bool> g_releaseAllRequested{false};
@@ -454,6 +454,54 @@ bool PatchImportSlot(HMODULE module, const char* importDll, const char* function
 }
 
 UINT WINAPI Hooked_SendInput(UINT cInputs, LPINPUT pInputs, int cbSize);
+HANDLE WINAPI Hooked_OpenProcess(DWORD access, BOOL inherit, DWORD pid);
+
+// Same as PatchImportSlot, but matches the function name in every import
+// descriptor of the module. Needed for OpenProcess, which different modules
+// import from kernel32.dll, kernelbase.dll or an api-ms-win-core-* API set
+// depending on how they were built.
+bool PatchImportSlotAnyDll(HMODULE module, const char* function,
+                           void* hook, void** original) {
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(module);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(reinterpret_cast<BYTE*>(module) + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    const IMAGE_DATA_DIRECTORY& dir =
+        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (dir.VirtualAddress == 0 || dir.Size == 0) return false;
+
+    auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(
+        reinterpret_cast<BYTE*>(module) + dir.VirtualAddress);
+
+    bool any = false;
+    for (; desc->Name != 0; ++desc) {
+        const DWORD nameRva = desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk;
+        auto* lookup = reinterpret_cast<IMAGE_THUNK_DATA*>(
+            reinterpret_cast<BYTE*>(module) + nameRva);
+        auto* slot = reinterpret_cast<IMAGE_THUNK_DATA*>(
+            reinterpret_cast<BYTE*>(module) + desc->FirstThunk);
+
+        for (; lookup->u1.AddressOfData != 0; ++lookup, ++slot) {
+            if (IMAGE_SNAP_BY_ORDINAL(lookup->u1.Ordinal)) continue;
+            auto* name = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(
+                reinterpret_cast<BYTE*>(module) + lookup->u1.AddressOfData);
+            if (strcmp(reinterpret_cast<const char*>(name->Name), function) != 0) continue;
+            if (slot->u1.Function == reinterpret_cast<ULONG_PTR>(hook)) continue;
+
+            DWORD oldProtect = 0;
+            if (!VirtualProtect(&slot->u1.Function, sizeof(void*), PAGE_READWRITE, &oldProtect)) {
+                continue;
+            }
+            if (original && !*original) *original = reinterpret_cast<void*>(slot->u1.Function);
+            slot->u1.Function = reinterpret_cast<ULONG_PTR>(hook);
+            DWORD ignored = 0;
+            VirtualProtect(&slot->u1.Function, sizeof(void*), oldProtect, &ignored);
+            any = true;
+        }
+    }
+    return any;
+}
 
 // SteamVR ships two interchangeable desktop-view modules: vrdesktop.dll, and
 // vrdesktop_graphics_capture.dll when the capture path is split out. Both import
@@ -461,13 +509,46 @@ UINT WINAPI Hooked_SendInput(UINT cInputs, LPINPUT pInputs, int cbSize);
 // the hook to one hard-coded module name silently misses the other - the pipe and
 // the helper look healthy while nothing is ever intercepted. Hook every importer.
 //
+// kernel32!OpenProcess is itself a stub that jumps through KERNEL32's own import
+// table. Patching that slot makes the "original" pointer resolve back to the hook
+// and recurse until the stack is gone, so the modules that provide or forward the
+// API are skipped. Only application modules (the desktop view, its dependencies
+// and this proxy) are patched, which is where the queries come from anyway.
+bool IsSystemProviderName(const wchar_t* name, size_t length) {
+    if (!name || length == 0) return false;
+    auto equals = [&](const wchar_t* candidate) {
+        const size_t len = wcslen(candidate);
+        if (len != length) return false;
+        return _wcsnicmp(name, candidate, len) == 0;
+    };
+    if (equals(L"kernel32.dll")) return true;
+    if (equals(L"kernelbase.dll")) return true;
+    if (equals(L"ntdll.dll")) return true;
+    static const wchar_t kApiSetPrefix[] = L"api-ms-win-";
+    constexpr size_t kApiSetPrefixLen = (sizeof(kApiSetPrefix) / sizeof(wchar_t)) - 1;
+    if (length > kApiSetPrefixLen && _wcsnicmp(name, kApiSetPrefix, kApiSetPrefixLen) == 0) {
+        return true;
+    }
+    return false;
+}
+
 // Called with the loader lock held (DLL notification): no logging, no allocation,
 // no LoadLibrary, no thread creation in here.
-bool PatchModuleLocked(HMODULE module) {
+bool PatchModuleLocked(HMODULE module, const wchar_t* baseName, size_t baseNameLength) {
     if (!module) return false;
-    return PatchImportSlot(module, "USER32.dll", "SendInput",
-                           reinterpret_cast<void*>(&Hooked_SendInput),
-                           reinterpret_cast<void**>(&g_origSendInput));
+    bool any = false;
+    if (PatchImportSlot(module, "USER32.dll", "SendInput",
+                        reinterpret_cast<void*>(&Hooked_SendInput),
+                        reinterpret_cast<void**>(&g_origSendInput))) {
+        any = true;
+    }
+    if (!IsSystemProviderName(baseName, baseNameLength) &&
+        PatchImportSlotAnyDll(module, "OpenProcess",
+                              reinterpret_cast<void*>(&Hooked_OpenProcess),
+                              reinterpret_cast<void**>(&g_origOpenProcess))) {
+        any = true;
+    }
+    return any;
 }
 
 using PFN_EnumProcessModules = BOOL(WINAPI*)(HANDLE, HMODULE*, DWORD, LPDWORD);
@@ -491,14 +572,14 @@ int PatchAllLoadedModules(std::wstring* patchedNames) {
     const DWORD count = needed / sizeof(HMODULE);
     int patched = 0;
     for (DWORD i = 0; i < count && i < 768; ++i) {
-        if (!PatchModuleLocked(modules[i])) continue;
+        wchar_t name[MAX_PATH] = {};
+        DWORD nameLen = 0;
+        if (nameFn) nameLen = nameFn(GetCurrentProcess(), modules[i], name, MAX_PATH);
+        if (!PatchModuleLocked(modules[i], name, nameLen)) continue;
         ++patched;
-        if (patchedNames && nameFn) {
-            wchar_t name[MAX_PATH] = {};
-            if (nameFn(GetCurrentProcess(), modules[i], name, MAX_PATH) > 0) {
-                if (!patchedNames->empty()) *patchedNames += L", ";
-                *patchedNames += name;
-            }
+        if (patchedNames && nameLen > 0) {
+            if (!patchedNames->empty()) *patchedNames += L", ";
+            *patchedNames += name;
         }
     }
     return patched;
@@ -536,8 +617,14 @@ VOID NTAPI OnDllNotification(ULONG reason, const LdrDllNotificationData* data, P
 
     if (reason == kDllNotificationReasonLoaded) {
         // Try every newly loaded module, not just the desktop-view one: the hook is
-        // a no-op for modules that do not import USER32!SendInput.
-        if (PatchModuleLocked(module)) {
+        // a no-op for modules that import neither USER32!SendInput nor OpenProcess.
+        const wchar_t* base = nullptr;
+        size_t baseLen = 0;
+        if (data->BaseDllName && data->BaseDllName->Buffer) {
+            base = data->BaseDllName->Buffer;
+            baseLen = data->BaseDllName->Length / sizeof(wchar_t);
+        }
+        if (PatchModuleLocked(module, base, baseLen)) {
             g_patchedModules.fetch_add(1, std::memory_order_relaxed);
             g_pendingLogFlags.fetch_or(kLogPatchOk);
         }
@@ -824,20 +911,10 @@ void FlushPendingLogs() {
         ProxyLog("Hooked_SendInput: first intercepted call (cInputs=%u) - hook is live",
                  g_firstCallInputs.load(std::memory_order_relaxed));
     }
-    if (flags & kLogTaskView) {
-        ProxyLog("Swallowed SteamVR's synthetic Win+Tab (Task View fallback)");
-    }
-    if (flags & kLogWinBatch) {
-        ProxyLog("Passed through a Windows-key batch that was not a complete Win+Tab");
-    }
-    if (g_kbdSamplePending.exchange(false, std::memory_order_relaxed)) {
-        AcquireSRWLockShared(&g_kbdSampleLock);
-        const uint32_t sampled = g_kbdSampleCount.load(std::memory_order_acquire);
-        for (uint32_t i = g_kbdSamplePrinted; i < sampled; ++i) {
-            ProxyLog("observed %s", g_kbdSamples[i]);
-        }
-        if (sampled > g_kbdSamplePrinted) g_kbdSamplePrinted = sampled;
-        ReleaseSRWLockShared(&g_kbdSampleLock);
+    if (flags & kLogQueryDowngrade) {
+        ProxyLog("OpenProcess: retried with PROCESS_QUERY_LIMITED_INFORMATION for elevated pid=%lu "
+                 "(desktop view keeps the window usable)",
+                 g_lastDowngradePid.load(std::memory_order_relaxed));
     }
 }
 
@@ -979,96 +1056,76 @@ DWORD WINAPI SenderThread(LPVOID) {
 }
 
 // ---------------------------------------------------------------------------
-// Hook
+// Hook: OpenProcess
 // ---------------------------------------------------------------------------
 
-// SteamVR 1.21 and later fall back to Task View whenever a window it believes it
-// cannot interact with takes input focus, so clicking an elevated window throws
-// the user straight back out of it. That fallback is a synthetic Win+Tab, and it
-// is pointless once the input bridge makes the window usable, so the combination
-// is swallowed here. Physical key presses never travel through SendInput, which
-// means the user's own Win+Tab is unaffected.
+// The desktop view decides whether it can interact with the foreground window by
+// opening that window's process. It asks for PROCESS_QUERY_INFORMATION (with
+// PROCESS_VM_READ in some builds), which Windows denies with ERROR_ACCESS_DENIED
+// as soon as the target runs at a higher integrity level. SteamVR then logs
 //
-// The desktop view may describe keys either by virtual-key code or by scan code
-// (KEYEVENTF_SCANCODE, in which case wVk is zero), so both forms are normalised.
-WORD NormaliseKey(const KEYBDINPUT& ki) {
-    if (ki.wVk != 0) return ki.wVk;
-    if ((ki.dwFlags & KEYEVENTF_SCANCODE) == 0) return 0;
-
-    switch (ki.wScan) {
-        case 0x5B: return VK_LWIN;
-        case 0x5C: return VK_RWIN;
-        case 0x0F: return VK_TAB;
-        default:   return 0;
-    }
+//     Will not cache name for PID: <pid>, reason: 5
+//     Unable to interact with foreground window. Displaying window switcher.
+//
+// and throws the user into its own window list the moment an elevated window is
+// clicked - which is exactly the interaction this feature is supposed to provide.
+//
+// PROCESS_QUERY_LIMITED_INFORMATION is granted in that situation and is enough
+// for everything the desktop view does with the handle: QueryFullProcessImageName
+// and GetModuleFileNameEx both return the full image path, and OpenProcessToken +
+// GetTokenInformation still report the integrity level (all verified against an
+// elevated process from a medium-integrity one). So a denied pure-query request is
+// retried with the limited mask.
+//
+// Anything that grants write-like power over the target is never downgraded: a
+// caller asking for VM_WRITE or DUP_HANDLE must keep failing rather than silently
+// receive a weaker handle.
+// True when the bridge can actually deliver input. Until the helper has answered
+// the handshake there is nothing to gain from making the desktop view believe an
+// elevated window is usable: it would drop its window-switcher fallback while
+// input still could not be delivered.
+bool BridgeActive() {
+#ifdef SHRV_TEST_FORCE_ENABLE
+    // Test builds only (never shipped): exercise the hooks without a helper.
+    return true;
+#else
+    return g_enabled.load(std::memory_order_relaxed) &&
+           g_helperReady.load(std::memory_order_relaxed);
+#endif
 }
 
-bool IsSyntheticTaskView(const INPUT* in, UINT count) {
-    bool winDown = false;
-    bool tabDown = false;
+HANDLE WINAPI Hooked_OpenProcess(DWORD access, BOOL inherit, DWORD pid) {
+    PFN_OpenProcess original = g_origOpenProcess ? g_origOpenProcess : g_kernel32OpenProcess;
+    if (!original) return nullptr;
 
-    for (UINT i = 0; i < count; ++i) {
-        const INPUT& e = in[i];
-        if (e.type != INPUT_KEYBOARD) continue;
-        if (e.ki.dwFlags & KEYEVENTF_KEYUP) continue;
+    HANDLE handle = original(access, inherit, pid);
+    if (handle) return handle;
+    if (GetLastError() != ERROR_ACCESS_DENIED) return handle;
 
-        const WORD vk = NormaliseKey(e.ki);
-        if (vk == VK_LWIN || vk == VK_RWIN) winDown = true;
-        else if (vk == VK_TAB) tabDown = true;
+    if (!BridgeActive()) return handle;
+
+    constexpr DWORD kPrivileged = PROCESS_VM_WRITE | PROCESS_VM_OPERATION |
+                                  PROCESS_CREATE_THREAD | PROCESS_DUP_HANDLE |
+                                  PROCESS_TERMINATE | PROCESS_SUSPEND_RESUME |
+                                  PROCESS_SET_INFORMATION | PROCESS_SET_QUOTA |
+                                  PROCESS_CREATE_PROCESS;
+    if (access & kPrivileged) return handle;
+    if ((access & (PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)) == 0) return handle;
+
+    HANDLE retry = original(PROCESS_QUERY_LIMITED_INFORMATION, inherit, pid);
+    if (retry) {
+        // OpenProcess leaves the last error at zero on success; the failed attempt
+        // above would otherwise leave ERROR_ACCESS_DENIED behind for the caller.
+        SetLastError(ERROR_SUCCESS);
+        g_lastDowngradePid.store(pid, std::memory_order_relaxed);
+        g_pendingLogFlags.fetch_or(kLogQueryDowngrade);
     }
-    return winDown && tabDown;
+    return retry;
 }
 
-// True for any batch that presses a Windows key. Used only for diagnostics, so
-// that a different trigger shape shows up in the log instead of failing silently.
-bool HasWinKeyDown(const INPUT* in, UINT count) {
-    for (UINT i = 0; i < count; ++i) {
-        const INPUT& e = in[i];
-        if (e.type != INPUT_KEYBOARD) continue;
-        if (e.ki.dwFlags & KEYEVENTF_KEYUP) continue;
-        const WORD vk = NormaliseKey(e.ki);
-        if (vk == VK_LWIN || vk == VK_RWIN) return true;
-    }
-    return false;
-}
-
-// Records the first few interesting keyboard batches (scan-code only, or one that
-// carries a Windows/Tab key) so the exact shape SteamVR uses can be read back from
-// the log. Bounded and filtered, so ordinary typing never fills the buffer.
-void SampleKeyBatch(const INPUT* in, UINT count) {
-    if (g_kbdSampleCount.load(std::memory_order_relaxed) >= kMaxKbdSamples) return;
-
-    bool interesting = false;
-    for (UINT i = 0; i < count && !interesting; ++i) {
-        const INPUT& e = in[i];
-        if (e.type != INPUT_KEYBOARD) continue;
-        const WORD vk = e.ki.wVk;
-        interesting = (vk == 0) || (vk == VK_LWIN) || (vk == VK_RWIN) || (vk == VK_TAB);
-    }
-    if (!interesting) return;
-
-    char buf[160] = {};
-    int off = snprintf(buf, sizeof(buf), "batch n=%u", count);
-    for (UINT i = 0; i < count && i < 6 && off > 0 &&
-                    off < static_cast<int>(sizeof(buf)) - 40; ++i) {
-        const INPUT& e = in[i];
-        if (e.type == INPUT_KEYBOARD) {
-            off += snprintf(buf + off, sizeof(buf) - off, " | vk=%02X sc=%02X f=%04X",
-                            e.ki.wVk, e.ki.wScan, e.ki.dwFlags);
-        } else if (e.type == INPUT_MOUSE) {
-            off += snprintf(buf + off, sizeof(buf) - off, " | mouse f=%04X", e.mi.dwFlags);
-        }
-    }
-
-    AcquireSRWLockExclusive(&g_kbdSampleLock);
-    const uint32_t n = g_kbdSampleCount.load(std::memory_order_relaxed);
-    if (n < kMaxKbdSamples) {
-        strncpy_s(g_kbdSamples[n], buf, _TRUNCATE);
-        g_kbdSampleCount.store(n + 1, std::memory_order_release);
-        g_kbdSamplePending.store(true, std::memory_order_relaxed);
-    }
-    ReleaseSRWLockExclusive(&g_kbdSampleLock);
-}
+// ---------------------------------------------------------------------------
+// Hook: SendInput
+// ---------------------------------------------------------------------------
 
 UINT WINAPI Hooked_SendInput(UINT cInputs, LPINPUT pInputs, int cbSize) {
     PFN_SendInput original = g_origSendInput ? g_origSendInput : g_user32SendInput;
@@ -1084,23 +1141,9 @@ UINT WINAPI Hooked_SendInput(UINT cInputs, LPINPUT pInputs, int cbSize) {
         return original(cInputs, pInputs, cbSize);
     }
 
-    SampleKeyBatch(pInputs, cInputs);
-
     if (!g_enabled.load(std::memory_order_relaxed) ||
         !g_helperReady.load(std::memory_order_relaxed)) {
         return original(cInputs, pInputs, cbSize);
-    }
-
-    // Suppress SteamVR's Task View fallback before anything else: it would undo
-    // the very interaction this feature exists to provide.
-    if (IsSyntheticTaskView(pInputs, cInputs)) {
-        g_pendingLogFlags.fetch_or(kLogTaskView);
-        return cInputs;
-    }
-    if (HasWinKeyDown(pInputs, cInputs)) {
-        // A different Windows-key combination (Win+D from the show-desktop button,
-        // for example). Pass it through, but leave a trace for diagnosis.
-        g_pendingLogFlags.fetch_or(kLogWinBatch);
     }
 
     if (cInputs > ShrvInput::kMaxInputsPerPacket) {
@@ -1151,6 +1194,12 @@ void InputForwardInitialize() {
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (user32) {
         g_user32SendInput = reinterpret_cast<PFN_SendInput>(GetProcAddress(user32, "SendInput"));
+    }
+
+    HMODULE kernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (kernel32) {
+        g_kernel32OpenProcess =
+            reinterpret_cast<PFN_OpenProcess>(GetProcAddress(kernel32, "OpenProcess"));
     }
 
     g_wakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);

@@ -2,7 +2,32 @@
 
 本项目的变更记录遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范，版本号遵循语义化版本。
 
+## [2.0.3] - 2026-12-07
+
+### 修复
+- **点击管理员窗口仍会被弹回窗口切换器**（2.0.1 与 2.0.2 的诊断方向是错的）。
+  触发者不是 `Win+Tab`：SteamVR 桌面视图会先用 `OpenProcess(PROCESS_QUERY_INFORMATION)`
+  探测前台窗口所属的进程，据此判断能否与它交互。中等完整性进程对高完整性目标调用该 API
+  会被系统以 `ERROR_ACCESS_DENIED` 拒绝，SteamVR 随后在 `vrdashboard.txt` 中记录
+  `Will not cache name for PID: <pid>, reason: 5` 与
+  `Unable to interact with foreground window. Displaying window switcher.`，并显示它自己的
+  窗口切换器（外观接近任务视图，但并非 Windows 的 Win+Tab）。
+
+  现在代理会 hook 桌面视图进程内的 `OpenProcess`：仅当请求是纯查询掩码、且系统返回
+  `ERROR_ACCESS_DENIED` 时，改用 `PROCESS_QUERY_LIMITED_INFORMATION` 重试。该权限对高完整性
+  目标是被授予的，且足以完成桌面视图所需的全部查询（`QueryFullProcessImageName`、
+  `GetModuleFileNameEx`、`OpenProcessToken` + `GetTokenInformation` 均已实测通过）。
+  带写权限的请求（`PROCESS_VM_WRITE`、`PROCESS_DUP_HANDLE` 等）永不降级，仍然失败；
+  仅在输入桥可用（`enable_admin_input=1` 且辅助进程已握手）时才生效，否则保留 SteamVR
+  原有的切换器兜底。
+
+### 移除
+- 删除 2.0.1 引入的 `Win+Tab` 识别/吞掉逻辑与 2.0.2 的键盘批次采样：桌面视图从不通过
+  `SendInput` 发送该组合键，日志中也从未出现过任何键盘批次。
+
 ## [2.0.2] - 2026-12-07
+
+> 本版无效，真实原因见 [2.0.3]。以下内容仅作历史记录。
 
 ### 修复
 - **2.0.1 的任务视图抑制未生效**：原实现只按虚拟键码（`wVk`）识别 `Win+Tab`，而桌面视图
@@ -15,6 +40,8 @@
   普通打字不会占用这些名额。
 
 ## [2.0.1] - 2026-12-07
+
+> 本版无效，真实原因见 [2.0.3]。以下内容仅作历史记录。
 
 ### 修复
 - **点击管理员窗口会被弹回任务视图**。SteamVR 1.21 起增加了一条兜底逻辑：桌面视图中
